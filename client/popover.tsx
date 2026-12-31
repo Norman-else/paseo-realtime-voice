@@ -27,7 +27,6 @@ export function createVoicePopover(
     workspaceId,
     agentId,
     close,
-    openScreen,
   }: PluginComposerPillPopoverProps) {
     const snap = useVoiceSnapshot(controller);
     const settings = useSettings(realtimeSettings);
@@ -415,18 +414,7 @@ export function createVoicePopover(
           )}
         </ScrollView>
 
-        <View style={styles.footer}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              close();
-              openScreen({ screenId: "console" });
-            }}
-          >
-            <Text style={{ color: theme.colors.accent, fontSize: fontSm, fontWeight: "500" }}>
-              Open Console
-            </Text>
-          </Pressable>
+        <View style={{ ...styles.footer, justifyContent: "flex-end" }}>
           <Pressable
             accessibilityRole="button"
             onPress={() => {

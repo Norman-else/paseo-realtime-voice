@@ -1354,7 +1354,6 @@ const SVG_ARROW_UP = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none
 const SVG_MIC = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`;
 const SVG_MIC_OFF = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`;
 const SVG_STOP_SQUARE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2.5"/></svg>`;
-const SVG_EXPAND = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>`;
 const SVG_AUDIO_LINES = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>`;
 
 function formatDuration(startedAt: number | null): string {
@@ -1386,7 +1385,6 @@ export function createNativeComposerOverlay(actions: {
   onStopCall: () => void;
   onReconnectCall: () => void;
   onInterrupt: () => void;
-  onOpenConsole: () => void;
   onOpenSettings: () => void;
   onDismissError: () => void;
 }): NativeComposerOverlayController {
@@ -2158,19 +2156,13 @@ export function createNativeComposerOverlay(actions: {
           wordBreak: "break-word",
           padding: "3px 6px 3px 0",
           scrollBehavior: "smooth",
-          cursor: "pointer",
           display: "none",
-        });
-        voiceCaptionEl.title = "Scroll to read · Click to open Realtime Voice Console";
-        voiceCaptionEl.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          actions.onOpenConsole();
         });
         voiceCenterEl.appendChild(voiceCaptionEl);
 
         rootEl.appendChild(voiceCenterEl);
 
-        // Right: Expand console (subtle) + Mute (44x44) + Stop (44x44 red square)
+        // Right: Mute (44x44) + Stop (44x44 red square) — exact Paseo RealtimeVoiceOverlay controls
         const right = document!.createElement("div");
         Object.assign(right.style, {
           display: "flex",
@@ -2179,17 +2171,6 @@ export function createNativeComposerOverlay(actions: {
           gap: "8px",
           flexShrink: "0",
         });
-
-        right.appendChild(
-          makeCircleButton({
-            size: 34,
-            bg: "transparent",
-            color: colors.foregroundMuted,
-            svg: SVG_EXPAND,
-            title: "Open Realtime Voice Console",
-            onClick: actions.onOpenConsole,
-          }),
-        );
 
         voiceMuteBtnEl = makeCircleButton({
           size: 44,

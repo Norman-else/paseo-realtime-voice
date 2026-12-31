@@ -2,21 +2,15 @@ import { settingsRpc } from "@getpaseo/plugin";
 import {
   type PluginClientContext,
   type PluginComposerPillItemProps,
-  type PluginSidebarItemProps,
   useAgent,
 } from "@getpaseo/plugin/client";
-import {
-  ComposerPill,
-  SidebarFooterIcon,
-  SidebarRow,
-} from "@getpaseo/plugin/client/ui";
+import { ComposerPill } from "@getpaseo/plugin/client/ui";
 import { useEffect } from "react";
 import {
   DEFAULT_REALTIME_SETTINGS,
   realtimeSettingsSchema,
 } from "./shared/settings";
 import { getSharedAudioCoordinator } from "./client/audio-coordinator";
-import { createVoiceConsoleScreen } from "./client/console-screen";
 import { createVoicePopover, useVoiceSnapshot } from "./client/popover";
 import { createSettingsScreen } from "./client/settings-screen";
 import { VoiceController, formatToolActivityLabel } from "./client/voice-store";
@@ -54,7 +48,6 @@ export default function contribute(client: PluginClientContext) {
       });
     },
     onInterrupt: () => controller.interrupt(),
-    onOpenConsole: () => client.openScreen({ screenId: "console" }),
     onOpenSettings: () => client.openSettings("settings"),
     onDismissError: () => controller.clearError(),
   });
@@ -138,14 +131,6 @@ export default function contribute(client: PluginClientContext) {
   });
 
   const PopoverContent = createVoicePopover(controller, (id) => client.openSettings(id));
-  const ConsoleScreen = createVoiceConsoleScreen(
-    controller,
-    (id) => client.openSettings(id),
-    (visible) => {
-      nativeOverlay.setSuppressed(visible);
-      runningVoiceSlot.setSuppressed(visible);
-    },
-  );
   const SettingsScreen = createSettingsScreen(controller);
 
   function RealtimeComposerPill({
@@ -224,60 +209,7 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  function RealtimeSidebarFooter({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
-    const snap = useVoiceSnapshot(controller);
-    useEffect(() => {
-      nativeOverlay.setTheme(theme.colors);
-      runningVoiceSlot.setTheme(theme.colors);
-    }, [theme.colors]);
-    const isLive = snap.callStatus === "connected" || snap.callStatus === "connecting";
-    const isDictating = snap.dictationStatus === "listening" || snap.dictationStatus === "connecting";
-    return (
-      <SidebarFooterIcon
-        icon={isLive && snap.muted ? "MicOff" : "AudioLines"}
-        label="GPT Realtime Voice"
-        active={currentScreen?.screenId === "console" || isLive}
-        badge={
-          isLive
-            ? {
-                text: snap.muted ? "MUTE" : "LIVE",
-                tone: snap.muted ? "warning" : "accent",
-              }
-            : isDictating
-              ? { text: "MIC", tone: "warning" }
-              : undefined
-        }
-        onPress={() => openScreen({ screenId: "console" })}
-      />
-    );
-  }
-
-  function RealtimeSidebarRowFallback({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
-    const snap = useVoiceSnapshot(controller);
-    useEffect(() => {
-      nativeOverlay.setTheme(theme.colors);
-      runningVoiceSlot.setTheme(theme.colors);
-    }, [theme.colors]);
-    const isLive = snap.callStatus === "connected" || snap.callStatus === "connecting";
-    return (
-      <SidebarRow
-        icon="AudioLines"
-        label={isLive ? "Realtime Voice (Live)" : "Realtime Voice"}
-        active={currentScreen?.screenId === "console"}
-        onPress={() => openScreen({ screenId: "console" })}
-      />
-    );
-  }
-
   const removers: Array<() => void> = [];
-
-  removers.push(
-    client.addScreen({
-      id: "console",
-      title: "Realtime Voice",
-      Component: ConsoleScreen,
-    }),
-  );
 
   removers.push(
     client.addSettingsScreen({
@@ -295,24 +227,6 @@ export default function contribute(client: PluginClientContext) {
       Component: RealtimeComposerPill,
     }),
   );
-
-  if (typeof client.addSidebarFooterIcon === "function") {
-    removers.push(
-      client.addSidebarFooterIcon({
-        id: "realtime-voice-footer",
-        title: "GPT Realtime Voice",
-        Component: RealtimeSidebarFooter,
-      }),
-    );
-  } else {
-    removers.push(
-      client.addSidebarHeaderItem({
-        id: "realtime-voice-header",
-        title: "GPT Realtime Voice",
-        Component: RealtimeSidebarRowFallback,
-      }),
-    );
-  }
 
   removers.push(
     client.addAction({
@@ -352,18 +266,6 @@ export default function contribute(client: PluginClientContext) {
 
   removers.push(
     client.addAction({
-      id: "open-console",
-      title: "Open GPT Realtime Voice console",
-      icon: "AudioLines",
-      context: "global",
-      run({ openScreen }) {
-        openScreen({ screenId: "console" });
-      },
-    }),
-  );
-
-  removers.push(
-    client.addAction({
       id: "open-settings",
       title: "Open GPT Realtime Voice settings",
       icon: "Settings",
@@ -379,7 +281,6 @@ export default function contribute(client: PluginClientContext) {
 
   removers.push(client.addCommandCenterItem({ id: "cc-toggle-call", action: "toggle-call", keywords: ["voice", "realtime", "gpt"] }));
   removers.push(client.addCommandCenterItem({ id: "cc-toggle-mute", action: "toggle-mute", keywords: ["voice", "mute", "mic"] }));
-  removers.push(client.addCommandCenterItem({ id: "cc-open-console", action: "open-console", keywords: ["voice", "realtime", "console"] }));
   removers.push(client.addCommandCenterItem({ id: "cc-open-settings", action: "open-settings", keywords: ["voice", "realtime", "settings"] }));
 
   return async () => {
