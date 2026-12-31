@@ -624,7 +624,9 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           }
         } else if (
           type === "response.output_audio_transcript.delta" ||
-          type === "response.audio_transcript.delta"
+          type === "response.audio_transcript.delta" ||
+          type === "response.output_text.delta" ||
+          type === "response.text.delta"
         ) {
           if (typeof msg.delta === "string") {
             opts.onTranscript({
@@ -636,13 +638,21 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           }
         } else if (
           type === "response.output_audio_transcript.done" ||
-          type === "response.audio_transcript.done"
+          type === "response.audio_transcript.done" ||
+          type === "response.output_text.done" ||
+          type === "response.text.done"
         ) {
-          if (typeof msg.transcript === "string") {
+          const finalText =
+            typeof msg.transcript === "string"
+              ? msg.transcript
+              : typeof msg.text === "string"
+                ? msg.text
+                : null;
+          if (finalText !== null) {
             opts.onTranscript({
               role: "assistant",
               itemId: String(msg.item_id ?? msg.response_id ?? "assistant"),
-              text: msg.transcript,
+              text: finalText,
               done: true,
             });
           }
@@ -1425,6 +1435,8 @@ export function createNativeComposerOverlay(actions: {
   let voiceMuteBtnEl: MinimalDomElement | null = null;
   let voiceStopBtnEl: MinimalDomElement | null = null;
   let lastCaptionItemId: string | null = null;
+  let captionAutoFollow = true;
+  let programmaticCaptionScroll = false;
   let waveCanvasEl: MinimalCanvasElement | null = null;
   let waveCtx: MinimalCanvas2dContext | null = null;
   let waveVariant: "voice" | "dictation" = "voice";
@@ -2146,17 +2158,22 @@ export function createNativeComposerOverlay(actions: {
         Object.assign(voiceCaptionEl.style, {
           flex: "1",
           minWidth: "0",
-          maxHeight: "60px",
+          maxHeight: "56px",
           overflowY: "auto",
           overflowX: "hidden",
           fontSize: "13px",
-          lineHeight: "1.48",
+          lineHeight: "1.45",
           color: colors.foregroundMuted,
           whiteSpace: "pre-wrap",
           wordBreak: "break-word",
-          padding: "3px 6px 3px 0",
-          scrollBehavior: "smooth",
+          padding: "2px 6px 2px 0",
           display: "none",
+        });
+        voiceCaptionEl.addEventListener("scroll", () => {
+          if (programmaticCaptionScroll || !voiceCaptionEl) return;
+          const distFromBottom =
+            voiceCaptionEl.scrollHeight - voiceCaptionEl.scrollTop - voiceCaptionEl.clientHeight;
+          captionAutoFollow = distFromBottom < 20;
         });
         voiceCenterEl.appendChild(voiceCaptionEl);
 
@@ -2224,48 +2241,55 @@ export function createNativeComposerOverlay(actions: {
       }
 
       if (voiceCaptionEl) {
-        let latest: VoiceStoreSnapshot["transcript"][number] | undefined;
-        for (let i = snap.transcript.length - 1; i >= 0; i -= 1) {
-          if (snap.transcript[i].role !== "tool") {
-            latest = snap.transcript[i];
-            break;
-          }
-        }
+        const live = snap.liveCaption;
         const toolLabel = formatToolActivityLabel(snap.activeTool);
         const itemId = toolLabel
           ? `tool:${snap.activeTool}`
-          : latest
-            ? `${latest.role}:${latest.itemId}`
+          : live
+            ? `${live.role}:${live.itemId}`
             : null;
         const lineText =
           snap.callStatus === "connecting"
             ? ""
-            : toolLabel || latest?.text || "";
+            : toolLabel || live?.text || "";
         if (lineText) {
           const isNewItem = itemId !== lastCaptionItemId;
           lastCaptionItemId = itemId;
-          const nearBottom =
-            voiceCaptionEl.scrollHeight - voiceCaptionEl.scrollTop - voiceCaptionEl.clientHeight < 28;
+          if (isNewItem) {
+            captionAutoFollow = true;
+          }
           voiceCaptionEl.textContent = lineText;
           voiceCaptionEl.style.display = "block";
           if (voiceCenterEl) voiceCenterEl.style.justifyContent = "flex-start";
           setWaveSize(184, 76);
 
-          const overflowing = voiceCaptionEl.scrollHeight > voiceCaptionEl.clientHeight + 2;
-          if (overflowing) {
-            const topFade = "linear-gradient(to bottom, transparent 0%, #000 22%, #000 100%)";
-            voiceCaptionEl.style.maskImage = topFade;
-            voiceCaptionEl.style.webkitMaskImage = topFade;
-            if (isNewItem || nearBottom) {
-              voiceCaptionEl.scrollTop = voiceCaptionEl.scrollHeight;
+          const syncCaptionScroll = () => {
+            if (!voiceCaptionEl) return;
+            const overflowing = voiceCaptionEl.scrollHeight > voiceCaptionEl.clientHeight + 2;
+            if (overflowing) {
+              if (captionAutoFollow) {
+                programmaticCaptionScroll = true;
+                voiceCaptionEl.scrollTop = voiceCaptionEl.scrollHeight;
+                setTimeout(() => {
+                  programmaticCaptionScroll = false;
+                }, 0);
+              }
+              const topFade = "linear-gradient(to bottom, transparent 0%, #000 22%, #000 100%)";
+              voiceCaptionEl.style.maskImage = topFade;
+              voiceCaptionEl.style.webkitMaskImage = topFade;
+            } else {
+              voiceCaptionEl.style.maskImage = "none";
+              voiceCaptionEl.style.webkitMaskImage = "none";
+              voiceCaptionEl.scrollTop = 0;
             }
-          } else {
-            voiceCaptionEl.style.maskImage = "none";
-            voiceCaptionEl.style.webkitMaskImage = "none";
-            voiceCaptionEl.scrollTop = 0;
+          };
+          syncCaptionScroll();
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(syncCaptionScroll);
           }
         } else {
           lastCaptionItemId = null;
+          captionAutoFollow = true;
           voiceCaptionEl.textContent = "";
           voiceCaptionEl.style.display = "none";
           if (voiceCenterEl) voiceCenterEl.style.justifyContent = "center";

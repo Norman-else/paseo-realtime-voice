@@ -524,4 +524,55 @@ describe("VoiceController", () => {
     assert.ok(inspectLabel.length > 0 && !inspectLabel.includes("get_focused_agent_context"));
     assert.equal(formatToolActivityLabel("end_voice_session"), "");
   });
+
+  test("late user transcription never clobbers liveCaption while assistant is streaming its reply", async () => {
+    const fake = createFakeDriver();
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: async () => ({}) as any,
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+      getFocusedComposer: () => null,
+    });
+
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS, idleTimeoutMinutes: 0 });
+    await controller.startCall({ focusedAgentId: "ag_1" });
+
+    // User finishes speaking -> assistant begins streaming immediately
+    fake.getCallbacks().onSpeakingState("listening");
+    fake.getCallbacks().onSpeakingState("speaking");
+    fake.getCallbacks().onTranscript({
+      role: "assistant",
+      itemId: "ai_1",
+      delta: "你好，我来看一下",
+      done: false,
+    });
+    assert.equal(controller.getSnapshot().liveCaption?.text, "你好，我来看一下");
+
+    // Late gpt-transcribe completed event for user's earlier utterance arrives mid-reply
+    fake.getCallbacks().onTranscript({
+      role: "user",
+      itemId: "u_0",
+      text: "Halo.",
+      done: true,
+    });
+    // Must stay on assistant's live reply instead of reverting to "Halo."
+    assert.equal(controller.getSnapshot().liveCaption?.role, "assistant");
+    assert.equal(controller.getSnapshot().liveCaption?.text, "你好，我来看一下");
+
+    // Assistant continues streaming -> liveCaption updates smoothly
+    fake.getCallbacks().onTranscript({
+      role: "assistant",
+      itemId: "ai_1",
+      delta: "目前方案已经更新完成。",
+      done: false,
+    });
+    assert.equal(
+      controller.getSnapshot().liveCaption?.text,
+      "你好，我来看一下目前方案已经更新完成。",
+    );
+
+    await controller.dispose();
+  });
 });

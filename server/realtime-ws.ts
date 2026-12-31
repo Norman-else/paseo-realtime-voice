@@ -277,7 +277,9 @@ export class RealtimeWsManager {
 
       if (
         type === "response.output_audio_transcript.delta" ||
-        type === "response.audio_transcript.delta"
+        type === "response.audio_transcript.delta" ||
+        type === "response.output_text.delta" ||
+        type === "response.text.delta"
       ) {
         if (typeof msg.delta === "string") {
           safePush({
@@ -293,14 +295,22 @@ export class RealtimeWsManager {
 
       if (
         type === "response.output_audio_transcript.done" ||
-        type === "response.audio_transcript.done"
+        type === "response.audio_transcript.done" ||
+        type === "response.output_text.done" ||
+        type === "response.text.done"
       ) {
-        if (typeof msg.transcript === "string") {
+        const finalText =
+          typeof msg.transcript === "string"
+            ? msg.transcript
+            : typeof msg.text === "string"
+              ? msg.text
+              : null;
+        if (finalText !== null) {
           safePush({
             type: "transcript",
             role: "assistant",
             itemId: String(msg.item_id ?? msg.response_id ?? "assistant"),
-            text: msg.transcript,
+            text: finalText,
             done: true,
           });
         }

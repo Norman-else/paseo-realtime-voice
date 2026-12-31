@@ -66,6 +66,7 @@ export interface VoiceStoreSnapshot {
   focusMode: FocusMode;
   activeTool: string | null;
   transcript: readonly TranscriptEntry[];
+  liveCaption: { role: "user" | "assistant" | "system"; itemId: string; text: string } | null;
   lastNotice: string | null;
   disconnectNotice: string | null;
   error: string | null;
@@ -185,6 +186,7 @@ export class VoiceController {
   private voiceEndTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingVoiceEnd = false;
   private voiceEndArmedAt = 0;
+  private hasAssistantInCurrentTurn = false;
   private pendingAnnouncements: VoiceAgentEvent[] = [];
   private disposed = false;
   private callAttemptId = 0;
@@ -218,6 +220,7 @@ export class VoiceController {
       focusMode: this.settings.defaultFocusMode,
       activeTool: null,
       transcript: [],
+      liveCaption: null,
       lastNotice: null,
       disconnectNotice: null,
       error: null,
@@ -381,9 +384,10 @@ export class VoiceController {
     const prev = this.snapshot.transcript;
     const idx = prev.findIndex((item) => item.itemId === ev.itemId && item.role === ev.role);
     let next: TranscriptEntry[];
+    let mergedText: string;
     if (idx >= 0) {
       const existing = prev[idx];
-      const mergedText =
+      mergedText =
         ev.text !== undefined ? ev.text : `${existing.text}${ev.delta ?? ""}`;
       next = prev.slice();
       next[idx] = {
@@ -392,14 +396,14 @@ export class VoiceController {
         done: ev.done,
       };
     } else {
-      const text = ev.text ?? ev.delta ?? "";
-      if (!text) return;
+      mergedText = ev.text ?? ev.delta ?? "";
+      if (!mergedText) return;
       next = [
         ...prev,
         {
           itemId: ev.itemId,
           role: ev.role,
-          text,
+          text: mergedText,
           done: ev.done,
           timestamp: Date.now(),
         },
@@ -408,7 +412,18 @@ export class VoiceController {
         next = next.slice(next.length - MAX_TRANSCRIPT_ITEMS);
       }
     }
-    this.update({ transcript: next });
+
+    let nextLiveCaption = this.snapshot.liveCaption;
+    if (ev.role === "assistant") {
+      this.hasAssistantInCurrentTurn = true;
+      nextLiveCaption = { role: "assistant", itemId: ev.itemId, text: mergedText };
+    } else if (ev.role === "user" || ev.role === "system") {
+      if (!this.hasAssistantInCurrentTurn && this.snapshot.speakingState !== "speaking") {
+        nextLiveCaption = { role: ev.role, itemId: ev.itemId, text: mergedText };
+      }
+    }
+
+    this.update({ transcript: next, liveCaption: nextLiveCaption });
     this.resetIdleTimer();
   }
 
@@ -487,6 +502,7 @@ export class VoiceController {
     const focusedAgentId = opts.focusedAgentId ?? null;
     const transport = this.settings.transport;
 
+    this.hasAssistantInCurrentTurn = false;
     // Flip to "connecting" synchronously before any await so rapid clicks cannot re-enter.
     this.update({
       callStatus: "connecting",
@@ -497,6 +513,7 @@ export class VoiceController {
       focusedAgentTitle: opts.focusedAgentTitle ?? null,
       focusMode,
       activeTool: null,
+      liveCaption: null,
       error: null,
       lastNotice: null,
       disconnectNotice: null,
@@ -595,6 +612,9 @@ export class VoiceController {
           },
           onSpeakingState: (speakingState) => {
             if (isStale()) return;
+            if (speakingState === "listening") {
+              this.hasAssistantInCurrentTurn = false;
+            }
             this.update({ speakingState });
             this.resetIdleTimer();
             if (speakingState === "idle") {
@@ -678,6 +698,9 @@ export class VoiceController {
                 this.resetIdleTimer();
                 break;
               case "state":
+                if (event.speakingState === "listening") {
+                  this.hasAssistantInCurrentTurn = false;
+                }
                 this.update({ speakingState: event.speakingState });
                 bridge.setAssistantSpeaking(event.speakingState === "speaking");
                 this.resetIdleTimer();
@@ -835,11 +858,13 @@ export class VoiceController {
       return;
     }
     await this.teardownCallResources();
+    this.hasAssistantInCurrentTurn = false;
     this.update({
       callStatus: "idle",
       muted: false,
       speakingState: "idle",
       activeTool: null,
+      liveCaption: null,
       disconnectNotice: notice ?? null,
       ...(notice ? { lastNotice: notice } : {}),
     });
@@ -1304,7 +1329,14 @@ export class VoiceController {
   }
 
   clearTranscript(): void {
-    this.update({ transcript: [], lastNotice: null, disconnectNotice: null, error: null });
+    this.hasAssistantInCurrentTurn = false;
+    this.update({
+      transcript: [],
+      liveCaption: null,
+      lastNotice: null,
+      disconnectNotice: null,
+      error: null,
+    });
   }
 
   async dispose(): Promise<void> {
