@@ -2,18 +2,18 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const REALTIME_MODEL_PRESETS = [
-  { value: "gpt-realtime-2.1", label: "gpt-realtime-2.1 (Flagship reasoning, smartest)" },
-  { value: "gpt-realtime-2.1-mini", label: "gpt-realtime-2.1-mini (Fast & cost-efficient)" },
-  { value: "gpt-realtime-1.5", label: "gpt-realtime-1.5 (Previous flagship)" },
-  { value: "gpt-realtime", label: "gpt-realtime (GA standard)" },
+  { value: "gpt-realtime-2.1", label: "gpt-realtime-2.1 · Flagship" },
+  { value: "gpt-realtime-2.1-mini", label: "gpt-realtime-2.1-mini · Fast" },
+  { value: "gpt-realtime-1.5", label: "gpt-realtime-1.5" },
+  { value: "gpt-realtime", label: "gpt-realtime · Standard" },
 ] as const;
 
 export const TRANSCRIPTION_MODEL_PRESETS = [
-  { value: "gpt-transcribe", label: "gpt-transcribe (Flagship accuracy, best for mixed CN/EN & code)" },
-  { value: "gpt-live-transcribe", label: "gpt-live-transcribe (Ultra-low-latency live streaming)" },
-  { value: "gpt-4o-transcribe", label: "gpt-4o-transcribe (Legacy high-accuracy)" },
-  { value: "gpt-4o-mini-transcribe", label: "gpt-4o-mini-transcribe (Legacy mini)" },
-  { value: "whisper-1", label: "whisper-1 (Classic Whisper)" },
+  { value: "gpt-transcribe", label: "gpt-transcribe · High accuracy" },
+  { value: "gpt-live-transcribe", label: "gpt-live-transcribe · Live stream" },
+  { value: "gpt-4o-transcribe", label: "gpt-4o-transcribe" },
+  { value: "gpt-4o-mini-transcribe", label: "gpt-4o-mini-transcribe" },
+  { value: "whisper-1", label: "whisper-1" },
 ] as const;
 
 export const VOICE_PRESETS = [
