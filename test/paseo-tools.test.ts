@@ -116,10 +116,11 @@ function makeFakePaseo(overrides: Partial<any> = {}): PaseoLike {
 }
 
 describe("executePaseoTool", () => {
-  test("exports all 8 Realtime orchestration tool definitions", () => {
+  test("exports all 9 Realtime orchestration tool definitions", () => {
     const names = REALTIME_TOOL_DEFINITIONS.map((t) => t.name).sort();
     assert.deepEqual(names, [
       "create_agent",
+      "end_voice_session",
       "get_focused_agent_context",
       "inspect_agent",
       "list_agents",
@@ -128,6 +129,15 @@ describe("executePaseoTool", () => {
       "send_agent_prompt",
       "set_focus_agent",
     ]);
+  });
+
+  test("end_voice_session signals client to close the voice session cleanly", async () => {
+    const res = await executePaseoTool(makeFakePaseo(), {
+      name: "end_voice_session",
+      argumentsJson: JSON.stringify({ reason: "user asked to exit" }),
+    });
+    assert.equal(res.endVoiceSession, true);
+    assert.equal(JSON.parse(res.outputJson).ok, true);
   });
 
   test("get_focused_agent_context returns structured error when no agent focused", async () => {

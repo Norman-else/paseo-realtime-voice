@@ -473,4 +473,42 @@ describe("VoiceController", () => {
     assert.equal(controller.getSnapshot().disconnectNotice, null);
     await controller.dispose();
   });
+
+  test("end_voice_session tool result closes the voice session cleanly without disconnectNotice", async () => {
+    const fake = createFakeDriver();
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: (async (contract: any) => {
+        if (contract?.name === "voice.execute_tool") {
+          return {
+            outputJson: JSON.stringify({ ok: true, ending: true }),
+            endVoiceSession: true,
+          };
+        }
+        return {};
+      }) as any,
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+      getFocusedComposer: () => null,
+    });
+
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS, idleTimeoutMinutes: 0 });
+    await controller.startCall({ focusedAgentId: "ag_1" });
+    assert.equal(controller.getSnapshot().callStatus, "connected");
+
+    await fake.getCallbacks().executeTool({
+      callId: "c_end",
+      name: "end_voice_session",
+      argumentsJson: "{}",
+    });
+    await new Promise((r) => setTimeout(r, 140));
+    fake.getCallbacks().onSpeakingState("idle");
+    await new Promise((r) => setTimeout(r, 240));
+
+    assert.equal(controller.getSnapshot().callStatus, "idle");
+    assert.equal(controller.getSnapshot().disconnectNotice, null);
+    assert.equal(fake.getClosedCount(), 1);
+    await controller.dispose();
+  });
 });

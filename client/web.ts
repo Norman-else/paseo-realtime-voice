@@ -2,6 +2,13 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Platform } from "react-native";
 import { classifyNativeButtonLabel } from "../shared/native-labels";
 import { decodePcm16Base64, downsampleFloat32ToInt16, encodePcm16Base64 } from "./pcm";
+import {
+  WAVE_BAND_COUNT,
+  extractVoiceBandsFromFft,
+  extractVoiceBandsFromPcm,
+  shapeVoiceAmplitude,
+  stepWaveEnvelope,
+} from "./wave-math";
 import type {
   ActiveDictationDriverHandle,
   ActiveVoiceDriverHandle,
@@ -79,6 +86,44 @@ interface MinimalAudioElement extends MinimalDomElement {
   play(): Promise<void>;
   pause(): void;
 }
+interface MinimalCanvasGradient {
+  addColorStop(offset: number, color: string): void;
+}
+interface MinimalCanvas2dContext {
+  globalCompositeOperation: string;
+  globalAlpha: number;
+  lineWidth: number;
+  lineCap: string;
+  lineJoin: string;
+  strokeStyle: string | MinimalCanvasGradient;
+  fillStyle: string | MinimalCanvasGradient;
+  shadowColor: string;
+  shadowBlur: number;
+  save(): void;
+  restore(): void;
+  setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void;
+  clearRect(x: number, y: number, w: number, h: number): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  closePath(): void;
+  stroke(): void;
+  fill(): void;
+  createLinearGradient(x0: number, y0: number, x1: number, y1: number): MinimalCanvasGradient;
+  createRadialGradient(
+    x0: number,
+    y0: number,
+    r0: number,
+    x1: number,
+    y1: number,
+    r1: number,
+  ): MinimalCanvasGradient;
+}
+interface MinimalCanvasElement extends MinimalDomElement {
+  width: number;
+  height: number;
+  getContext(contextId: "2d"): MinimalCanvas2dContext | null;
+}
 interface MinimalDomEvent {
   target: unknown;
   key?: string;
@@ -119,11 +164,14 @@ declare const window:
   | {
       innerWidth: number;
       innerHeight: number;
+      devicePixelRatio?: number;
       getComputedStyle?(el: MinimalDomElement): Record<string, string>;
       addEventListener(type: string, listener: () => void, options?: { capture?: boolean }): void;
       removeEventListener(type: string, listener: () => void, options?: { capture?: boolean }): void;
     }
   | undefined;
+declare const requestAnimationFrame: ((cb: (timeMs: number) => void) => number) | undefined;
+declare const cancelAnimationFrame: ((id: number) => void) | undefined;
 declare const ResizeObserver:
   | (new (cb: () => void) => { observe(el: MinimalDomElement): void; disconnect(): void })
   | undefined;
@@ -197,7 +245,7 @@ function stopMediaStream(stream: MinimalMediaStream | null) {
 }
 
 function createStreamVolumeMonitor(
-  onVolume: ((volume: number) => void) | undefined,
+  onVolume: ((volume: number, bands?: readonly number[]) => void) | undefined,
 ): {
   addStream(stream: MinimalMediaStream): void;
   close(): void;
@@ -206,32 +254,45 @@ function createStreamVolumeMonitor(
     return { addStream: () => {}, close: () => {} };
   }
   let ctx: any = null;
-  const analysers: Array<{ analyser: any; data: Uint8Array }> = [];
+  const analysers: Array<{ analyser: any; timeData: Uint8Array; freqData: Uint8Array }> = [];
   let timer: ReturnType<typeof setInterval> | null = null;
   let smoothed = 0;
+  const smoothedBands = new Array<number>(WAVE_BAND_COUNT).fill(0);
 
   const startLoop = () => {
     if (timer !== null) return;
     timer = setInterval(() => {
-      let peak = 0;
+      let peakVol = 0;
+      const peakBands = new Array<number>(WAVE_BAND_COUNT).fill(0);
+      const sampleRate = typeof ctx?.sampleRate === "number" && ctx.sampleRate > 0 ? ctx.sampleRate : 48000;
+
       for (const entry of analysers) {
         try {
-          entry.analyser.getByteTimeDomainData(entry.data);
+          entry.analyser.getByteTimeDomainData(entry.timeData);
           let sumSq = 0;
-          for (let i = 0; i < entry.data.length; i += 1) {
-            const norm = (entry.data[i] - 128) / 128;
+          for (let i = 0; i < entry.timeData.length; i += 1) {
+            const norm = (entry.timeData[i] - 128) / 128;
             sumSq += norm * norm;
           }
-          const rms = Math.sqrt(sumSq / entry.data.length);
-          const scaled = Math.min(1, rms * 4.2);
-          if (scaled > peak) peak = scaled;
+          const vol = shapeVoiceAmplitude(Math.sqrt(sumSq / entry.timeData.length));
+          if (vol > peakVol) peakVol = vol;
+
+          entry.analyser.getByteFrequencyData(entry.freqData);
+          const bands = extractVoiceBandsFromFft(entry.freqData, sampleRate);
+          for (let b = 0; b < WAVE_BAND_COUNT; b += 1) {
+            if (bands[b] > peakBands[b]) peakBands[b] = bands[b];
+          }
         } catch {
           // ignore
         }
       }
-      smoothed = peak > smoothed ? smoothed * 0.35 + peak * 0.65 : smoothed * 0.72 + peak * 0.28;
-      onVolume(smoothed < 0.015 ? 0 : smoothed);
-    }, 45);
+
+      smoothed = stepWaveEnvelope(smoothed, peakVol, 0.032);
+      for (let b = 0; b < WAVE_BAND_COUNT; b += 1) {
+        smoothedBands[b] = stepWaveEnvelope(smoothedBands[b], peakBands[b], 0.032);
+      }
+      onVolume(smoothed, smoothedBands.slice());
+    }, 32);
   };
 
   return {
@@ -244,9 +305,13 @@ function createStreamVolumeMonitor(
         const source = ctx.createMediaStreamSource(stream);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
-        analyser.smoothingTimeConstant = 0.5;
+        analyser.smoothingTimeConstant = 0.52;
         source.connect(analyser);
-        analysers.push({ analyser, data: new Uint8Array(analyser.fftSize) });
+        analysers.push({
+          analyser,
+          timeData: new Uint8Array(analyser.fftSize),
+          freqData: new Uint8Array(analyser.frequencyBinCount),
+        });
         startLoop();
       } catch {
         // non-fatal meter setup failure
@@ -258,7 +323,7 @@ function createStreamVolumeMonitor(
         timer = null;
       }
       analysers.length = 0;
-      onVolume(0);
+      onVolume(0, new Array<number>(WAVE_BAND_COUNT).fill(0));
       if (ctx) {
         const toClose = ctx;
         ctx = null;
@@ -266,16 +331,6 @@ function createStreamVolumeMonitor(
       }
     },
   };
-}
-
-function computeFloatChunkVolume(chunk: Float32Array): number {
-  if (chunk.length === 0) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < chunk.length; i += 1) {
-    sumSq += chunk[i] * chunk[i];
-  }
-  const rms = Math.sqrt(sumSq / chunk.length);
-  return Math.min(1, rms * 4.2);
 }
 
 async function createLoopbackAecSink(
@@ -790,10 +845,11 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
       const handleFloatChunk = (chunk: Float32Array) => {
         if (closed) return;
         if (muted || opts.shouldSuppressUplink()) {
-          if (muted) opts.onVolume?.(0);
+          if (muted) opts.onVolume?.(0, new Array<number>(WAVE_BAND_COUNT).fill(0));
           return;
         }
-        opts.onVolume?.(computeFloatChunkVolume(chunk));
+        const { volume, bands } = extractVoiceBandsFromPcm(chunk);
+        opts.onVolume?.(volume, bands);
         const pcm = downsampleFloat32ToInt16(chunk, ctx.sampleRate, 24000);
         for (let i = 0; i < pcm.length; i += 1) {
           pendingSamples.push(pcm[i]);
@@ -875,7 +931,8 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         if (closed || opts.mode !== "voice") return;
         const floats = decodePcm16Base64(pcm16Base64);
         if (floats.length === 0) return;
-        opts.onVolume?.(computeFloatChunkVolume(floats));
+        const { volume, bands } = extractVoiceBandsFromPcm(floats);
+        opts.onVolume?.(volume, bands);
         if (ctx.state === "suspended") {
           void ctx.resume().catch(() => {});
         }
@@ -1186,7 +1243,7 @@ export interface NativeComposerOverlayController {
   setSuppressed(suppressed: boolean): void;
   setTheme(colors: PluginTheme["colors"]): void;
   render(snapshot: VoiceStoreSnapshot): void;
-  setVolume(volume: number): void;
+  setVolume(volume: number, bands?: readonly number[]): void;
   destroy(): void;
 }
 
@@ -1235,10 +1292,23 @@ export function createNativeComposerOverlay(actions: {
 
   let anchorEl: MinimalDomElement | null = null;
   let rootEl: MinimalDomElement | null = null;
-  let meterBars: MinimalDomElement[] = [];
   let timerEl: MinimalDomElement | null = null;
   let previewEl: MinimalDomElement | null = null;
   let voiceCaptionEl: MinimalDomElement | null = null;
+  let waveCanvasEl: MinimalCanvasElement | null = null;
+  let waveCtx: MinimalCanvas2dContext | null = null;
+  let waveVariant: "voice" | "dictation" = "voice";
+  let waveWidth = 180;
+  let waveHeight = 52;
+  let waveMuted = false;
+  let waveRafId: number | null = null;
+  let waveTimerId: ReturnType<typeof setInterval> | null = null;
+  let waveLastFrameMs = 0;
+  let wavePhase = 0;
+  let targetVolume = 0;
+  const targetBands = new Array<number>(WAVE_BAND_COUNT).fill(0);
+  let displayVolume = 0;
+  const displayBands = new Array<number>(WAVE_BAND_COUNT).fill(0);
   let resizeObserver: { observe(el: MinimalDomElement): void; disconnect(): void } | null = null;
   let durationInterval: ReturnType<typeof setInterval> | null = null;
   let keydownAttached = false;
@@ -1246,7 +1316,6 @@ export function createNativeComposerOverlay(actions: {
   let renderedKey = "";
   let suppressed = false;
   let lastSnapshot: VoiceStoreSnapshot | null = null;
-  let lastVolume = 0;
 
   const positionRoot = () => {
     if (!rootEl) return;
@@ -1296,7 +1365,22 @@ export function createNativeComposerOverlay(actions: {
     }
   };
 
+  const stopWaveLoop = () => {
+    if (waveRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(waveRafId);
+      waveRafId = null;
+    }
+    if (waveTimerId !== null) {
+      clearInterval(waveTimerId);
+      waveTimerId = null;
+    }
+    waveCanvasEl = null;
+    waveCtx = null;
+    waveLastFrameMs = 0;
+  };
+
   const unmount = () => {
+    stopWaveLoop();
     if (durationInterval !== null) {
       clearInterval(durationInterval);
       durationInterval = null;
@@ -1315,7 +1399,6 @@ export function createNativeComposerOverlay(actions: {
       rootEl.remove();
       rootEl = null;
     }
-    meterBars = [];
     timerEl = null;
     previewEl = null;
     voiceCaptionEl = null;
@@ -1352,23 +1435,284 @@ export function createNativeComposerOverlay(actions: {
     positionRoot();
   };
 
-  const applyMeterVisual = (volume: number, muted: boolean, active: boolean) => {
-    if (meterBars.length !== 3) return;
-    const multipliers = [1.2, 1.05, 0.9];
-    const minH = 12;
-    const maxBoost = 28;
-    const v = muted ? 0 : volume;
-    const baseOpacity = muted ? 0.3 : active ? 0.92 : 0.55;
-    for (let i = 0; i < 3; i += 1) {
-      const bar = meterBars[i];
-      const h = Math.round(minH + maxBoost * v * multipliers[i]);
-      bar.style.height = `${h}px`;
-      bar.style.opacity = String(Math.min(1, baseOpacity + (active && !muted ? v * 0.25 : 0)));
-      bar.style.animation =
-        !muted && v < 0.02
-          ? `paseo-rt-pulse ${800 + i * 200}ms ease-in-out ${i * 180}ms infinite`
-          : "none";
+  const VOICE_WAVE_SPECS = [
+    { c0: "#7c3aed", c1: "#6366f1", glow: "rgba(124, 58, 237, 0.75)", freq: 1.35, speed: 1.9, scale: 0.94, offset: 0.2 },
+    { c0: "#06b6d4", c1: "#38bdf8", glow: "rgba(6, 182, 212, 0.8)", freq: 1.85, speed: -2.4, scale: 1.0, offset: 1.4 },
+    { c0: "#ec4899", c1: "#f43f5e", glow: "rgba(236, 72, 153, 0.85)", freq: 2.25, speed: 2.9, scale: 1.14, offset: 2.6 },
+    { c0: "#f97316", c1: "#facc15", glow: "rgba(250, 204, 21, 0.78)", freq: 2.8, speed: -3.3, scale: 0.9, offset: 3.9 },
+    { c0: "#10b981", c1: "#2dd4bf", glow: "rgba(45, 212, 191, 0.75)", freq: 3.4, speed: 3.8, scale: 0.78, offset: 5.1 },
+  ] as const;
+
+  const DICTATION_WAVE_SPECS = [
+    { c0: "#e9d5ff", c1: "#c4b5fd", glow: "rgba(233, 213, 255, 0.85)", freq: 1.35, speed: 1.9, scale: 0.92, offset: 0.2 },
+    { c0: "#67e8f9", c1: "#38bdf8", glow: "rgba(103, 232, 249, 0.9)", freq: 1.85, speed: -2.4, scale: 1.0, offset: 1.4 },
+    { c0: "#fbcfe8", c1: "#f472b6", glow: "rgba(249, 168, 212, 0.9)", freq: 2.25, speed: 2.9, scale: 1.12, offset: 2.6 },
+    { c0: "#fef08a", c1: "#fde047", glow: "rgba(254, 240, 138, 0.85)", freq: 2.8, speed: -3.3, scale: 0.88, offset: 3.9 },
+    { c0: "#a7f3d0", c1: "#ffffff", glow: "rgba(255, 255, 255, 0.9)", freq: 3.4, speed: 3.8, scale: 0.8, offset: 5.1 },
+  ] as const;
+
+  const drawWaveFrame = (nowMs: number) => {
+    if (!waveCtx || !waveCanvasEl) return;
+    const dt = waveLastFrameMs > 0 ? Math.min(0.05, Math.max(0.008, (nowMs - waveLastFrameMs) / 1000)) : 0.016;
+    waveLastFrameMs = nowMs;
+
+    const goalVol = waveMuted ? 0 : targetVolume;
+    displayVolume = stepWaveEnvelope(displayVolume, goalVol, dt);
+    for (let i = 0; i < WAVE_BAND_COUNT; i += 1) {
+      const goalBand = waveMuted ? 0 : targetBands[i];
+      displayBands[i] = stepWaveEnvelope(displayBands[i], goalBand, dt);
     }
+
+    const speedBoost = waveMuted ? 0.15 : 0.48 + displayVolume * 2.3;
+    wavePhase += dt * speedBoost;
+
+    const dpr = Math.min(2, window?.devicePixelRatio ?? 1);
+    const targetPxW = Math.round(waveWidth * dpr);
+    const targetPxH = Math.round(waveHeight * dpr);
+    if (waveCanvasEl.width !== targetPxW || waveCanvasEl.height !== targetPxH) {
+      waveCanvasEl.width = targetPxW;
+      waveCanvasEl.height = targetPxH;
+    }
+
+    const ctx = waveCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, waveWidth, waveHeight);
+
+    const midY = waveHeight / 2;
+    const maxAmp = waveHeight * 0.43;
+
+    if (waveMuted && displayVolume < 0.01) {
+      ctx.save();
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 0.45;
+      ctx.strokeStyle = colors.foregroundMuted;
+      ctx.lineWidth = 2;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(10, midY);
+      ctx.lineTo(waveWidth - 10, midY);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    // Soft dynamic aurora backlight halo that blooms proportionally to voice loudness
+    if (displayVolume > 0.02) {
+      ctx.save();
+      const haloRadius = Math.max(waveWidth * 0.42, 48);
+      const halo = ctx.createRadialGradient(
+        waveWidth * 0.5,
+        midY,
+        2,
+        waveWidth * 0.5,
+        midY,
+        haloRadius,
+      );
+      if (waveVariant === "voice") {
+        halo.addColorStop(0, `rgba(236, 72, 153, ${(0.06 + displayVolume * 0.24).toFixed(3)})`);
+        halo.addColorStop(0.5, `rgba(56, 189, 248, ${(0.04 + displayVolume * 0.16).toFixed(3)})`);
+        halo.addColorStop(1, "rgba(0, 0, 0, 0)");
+      } else {
+        halo.addColorStop(0, `rgba(255, 255, 255, ${(0.1 + displayVolume * 0.22).toFixed(3)})`);
+        halo.addColorStop(1, "rgba(255, 255, 255, 0)");
+      }
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(waveWidth, 0);
+      ctx.lineTo(waveWidth, waveHeight);
+      ctx.lineTo(0, waveHeight);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const specs = waveVariant === "voice" ? VOICE_WAVE_SPECS : DICTATION_WAVE_SPECS;
+    const steps = Math.max(48, Math.round(waveWidth / 2.6));
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i];
+      const bandEnergy = displayBands[i] ?? displayVolume;
+      const energy = Math.min(1, displayVolume * 0.48 + bandEnergy * 0.56);
+      const idleBreath = 1.45 + 0.65 * Math.sin(wavePhase * 1.1 + spec.offset);
+      const amp = (idleBreath + energy * maxAmp * spec.scale) * (waveMuted ? 0.2 : 1);
+      const phase = wavePhase * spec.speed + spec.offset;
+
+      const grad = ctx.createLinearGradient(0, midY, waveWidth, midY);
+      grad.addColorStop(0, "rgba(0,0,0,0)");
+      grad.addColorStop(0.18, spec.c0);
+      grad.addColorStop(0.5, spec.c1);
+      grad.addColorStop(0.82, spec.c0);
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+
+      // Translucent symmetric aurora ribbon fill
+      if (energy > 0.03) {
+        ctx.save();
+        ctx.globalAlpha = Math.min(0.32, 0.07 + energy * 0.22);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        for (let s = 0; s <= steps; s += 1) {
+          const u = s / steps;
+          const x = u * waveWidth;
+          const env = Math.pow(Math.sin(Math.PI * u), 1.85);
+          const wave =
+            Math.sin(u * spec.freq * Math.PI * 2 + phase) +
+            0.34 * Math.sin(u * spec.freq * Math.PI * 3.7 - phase * 1.25);
+          const y = midY + wave * env * amp * 0.78;
+          if (s === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        for (let s = steps; s >= 0; s -= 1) {
+          const u = s / steps;
+          const x = u * waveWidth;
+          const env = Math.pow(Math.sin(Math.PI * u), 1.85);
+          const wave =
+            Math.sin(u * spec.freq * Math.PI * 2 + phase) +
+            0.34 * Math.sin(u * spec.freq * Math.PI * 3.7 - phase * 1.25);
+          const y = midY - wave * env * amp * 0.55;
+          ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Luminous glowing wave stroke
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, 0.52 + energy * 0.48);
+      ctx.strokeStyle = grad;
+      ctx.shadowColor = spec.glow;
+      ctx.shadowBlur = 4 + energy * 12;
+      ctx.lineWidth = 1.65 + energy * 1.35;
+      ctx.beginPath();
+      for (let s = 0; s <= steps; s += 1) {
+        const u = s / steps;
+        const x = u * waveWidth;
+        const env = Math.pow(Math.sin(Math.PI * u), 1.85);
+        const wave =
+          Math.sin(u * spec.freq * Math.PI * 2 + phase) +
+          0.34 * Math.sin(u * spec.freq * Math.PI * 3.7 - phase * 1.25);
+        const y = midY + wave * env * amp;
+        if (s === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Crisp prism white core thread when speaking strongly
+    if (displayVolume > 0.08 && !waveMuted) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.75, displayVolume * 0.72);
+      const coreGrad = ctx.createLinearGradient(0, midY, waveWidth, midY);
+      coreGrad.addColorStop(0, "rgba(255,255,255,0)");
+      coreGrad.addColorStop(0.25, "rgba(255,255,255,0.85)");
+      coreGrad.addColorStop(0.5, "rgba(255,255,255,1)");
+      coreGrad.addColorStop(0.75, "rgba(255,255,255,0.85)");
+      coreGrad.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.strokeStyle = coreGrad;
+      ctx.lineWidth = 1.3;
+      ctx.shadowColor = "rgba(255,255,255,0.85)";
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      const coreAmp = displayVolume * maxAmp * 0.62;
+      for (let s = 0; s <= steps; s += 1) {
+        const u = s / steps;
+        const x = u * waveWidth;
+        const env = Math.pow(Math.sin(Math.PI * u), 2.1);
+        const y = midY + Math.sin(u * 2.1 * Math.PI * 2 + wavePhase * 2.7) * env * coreAmp;
+        if (s === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  };
+
+  const startWaveLoop = () => {
+    if (waveRafId !== null || waveTimerId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      const tick = (t: number) => {
+        if (!waveCtx || !waveCanvasEl) {
+          waveRafId = null;
+          return;
+        }
+        drawWaveFrame(t);
+        waveRafId = requestAnimationFrame(tick);
+      };
+      waveRafId = requestAnimationFrame(tick);
+    } else {
+      waveTimerId = setInterval(() => {
+        drawWaveFrame(Date.now());
+      }, 33);
+    }
+  };
+
+  const setWaveSize = (w: number, h: number) => {
+    if (waveWidth === w && waveHeight === h) return;
+    waveWidth = w;
+    waveHeight = h;
+    if (waveCanvasEl) {
+      waveCanvasEl.style.width = `${w}px`;
+      waveCanvasEl.style.height = `${h}px`;
+    }
+  };
+
+  const createWaveElement = (
+    variant: "voice" | "dictation",
+    width: number,
+    height: number,
+  ): MinimalDomElement => {
+    stopWaveLoop();
+    waveVariant = variant;
+    waveWidth = width;
+    waveHeight = height;
+
+    const canvas = document!.createElement("canvas") as MinimalCanvasElement;
+    Object.assign(canvas.style, {
+      width: `${width}px`,
+      height: `${height}px`,
+      display: "block",
+      flexShrink: "0",
+      transition: "width 180ms ease",
+    });
+    const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    if (ctx) {
+      waveCanvasEl = canvas;
+      waveCtx = ctx;
+      startWaveLoop();
+      return canvas;
+    }
+
+    // Minimal fallback if canvas 2d context is unavailable
+    const fallback = document!.createElement("div");
+    Object.assign(fallback.style, {
+      width: `${width}px`,
+      height: `${height}px`,
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: "6px",
+      flexShrink: "0",
+    });
+    for (const c of ["#7c3aed", "#06b6d4", "#ec4899", "#f97316", "#10b981"]) {
+      const dot = document!.createElement("div");
+      Object.assign(dot.style, {
+        width: "7px",
+        height: "16px",
+        borderRadius: "4px",
+        backgroundColor: c,
+      });
+      fallback.appendChild(dot);
+    }
+    return fallback;
   };
 
   const makeCircleButton = (opts: {
@@ -1401,34 +1745,6 @@ export function createNativeComposerOverlay(actions: {
       opts.onClick();
     });
     return btn;
-  };
-
-  const createMeterElement = (barColor: string): MinimalDomElement => {
-    const wrap = document!.createElement("div");
-    Object.assign(wrap.style, {
-      display: "flex",
-      flexDirection: "row",
-      alignItems: "center",
-      justifyContent: "center",
-      gap: "8px",
-      width: "44px",
-      height: "44px",
-      flexShrink: "0",
-    });
-    meterBars = [];
-    for (let i = 0; i < 3; i += 1) {
-      const bar = document!.createElement("div");
-      Object.assign(bar.style, {
-        width: "8px",
-        height: "12px",
-        borderRadius: "4px",
-        backgroundColor: barColor,
-        transition: "height 75ms cubic-bezier(0.22, 1, 0.36, 1), opacity 120ms ease",
-      });
-      wrap.appendChild(bar);
-      meterBars.push(bar);
-    }
-    return wrap;
   };
 
   const render = (snap: VoiceStoreSnapshot) => {
@@ -1468,8 +1784,8 @@ export function createNativeComposerOverlay(actions: {
           clearInterval(durationInterval);
           durationInterval = null;
         }
+        stopWaveLoop();
         rootEl.innerHTML = "";
-        meterBars = [];
         timerEl = null;
         previewEl = null;
         voiceCaptionEl = null;
@@ -1489,7 +1805,7 @@ export function createNativeComposerOverlay(actions: {
         });
         rootEl.appendChild(cancelBtn);
 
-        // Center: 3-bar VolumeMeter + tabular-nums timer + subtle live preview
+        // Center: Colorful audio-reactive wave + tabular-nums timer + subtle live preview
         const center = document!.createElement("div");
         Object.assign(center.style, {
           flex: "1",
@@ -1507,10 +1823,10 @@ export function createNativeComposerOverlay(actions: {
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap: "14px",
+          gap: "12px",
         });
 
-        topRow.appendChild(createMeterElement(colors.accentForeground));
+        topRow.appendChild(createWaveElement("dictation", 132, 42));
 
         timerEl = document!.createElement("span");
         Object.assign(timerEl.style, {
@@ -1613,11 +1929,7 @@ export function createNativeComposerOverlay(actions: {
         }
       }
 
-      applyMeterVisual(
-        lastVolume,
-        snap.dictationStatus !== "listening",
-        snap.dictationStatus === "listening",
-      );
+      waveMuted = snap.dictationStatus !== "listening";
       return;
     }
 
@@ -1637,8 +1949,8 @@ export function createNativeComposerOverlay(actions: {
 
       if (renderedKey !== nextKey) {
         renderedKey = nextKey;
+        stopWaveLoop();
         rootEl.innerHTML = "";
-        meterBars = [];
         timerEl = null;
         previewEl = null;
         voiceCaptionEl = null;
@@ -1647,7 +1959,7 @@ export function createNativeComposerOverlay(actions: {
         rootEl.style.border = `1px solid ${colors.border}`;
         rootEl.style.color = colors.foreground;
 
-        // Center: 3-bar VolumeMeter + optional single-line live caption (no title header)
+        // Center: Colorful 60fps audio-reactive aurora wave + optional single-line live caption
         const center = document!.createElement("div");
         Object.assign(center.style, {
           flex: "1",
@@ -1656,10 +1968,10 @@ export function createNativeComposerOverlay(actions: {
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap: "16px",
+          gap: "14px",
         });
 
-        center.appendChild(createMeterElement(colors.foreground));
+        center.appendChild(createWaveElement("voice", 220, 52));
 
         voiceCaptionEl = document!.createElement("div");
         Object.assign(voiceCaptionEl.style, {
@@ -1746,17 +2058,15 @@ export function createNativeComposerOverlay(actions: {
         if (lineText) {
           voiceCaptionEl.textContent = lineText;
           voiceCaptionEl.style.display = "block";
+          setWaveSize(164, 52);
         } else {
           voiceCaptionEl.textContent = "";
           voiceCaptionEl.style.display = "none";
+          setWaveSize(240, 52);
         }
       }
 
-      applyMeterVisual(
-        lastVolume,
-        snap.muted || snap.callStatus === "connecting",
-        snap.speakingState === "speaking" || snap.speakingState === "listening",
-      );
+      waveMuted = snap.muted || snap.callStatus === "connecting";
       return;
     }
 
@@ -1765,8 +2075,8 @@ export function createNativeComposerOverlay(actions: {
       currentMode = "notice";
       if (renderedKey === nextNoticeKey) return;
       renderedKey = nextNoticeKey;
+      stopWaveLoop();
       rootEl.innerHTML = "";
-      meterBars = [];
       timerEl = null;
       previewEl = null;
       voiceCaptionEl = null;
@@ -1837,8 +2147,8 @@ export function createNativeComposerOverlay(actions: {
     currentMode = "error";
     if (renderedKey === nextErrorKey) return;
     renderedKey = nextErrorKey;
+    stopWaveLoop();
     rootEl.innerHTML = "";
-    meterBars = [];
     timerEl = null;
     previewEl = null;
     voiceCaptionEl = null;
@@ -1950,21 +2260,17 @@ export function createNativeComposerOverlay(actions: {
       }
     },
     render,
-    setVolume(volume: number) {
-      lastVolume = volume;
-      if (!lastSnapshot || currentMode === "none") return;
-      if (currentMode === "dictation") {
-        applyMeterVisual(
-          volume,
-          lastSnapshot.dictationStatus !== "listening",
-          lastSnapshot.dictationStatus === "listening",
-        );
-      } else if (currentMode === "voice") {
-        applyMeterVisual(
-          volume,
-          lastSnapshot.muted || lastSnapshot.callStatus === "connecting",
-          lastSnapshot.speakingState === "speaking" || lastSnapshot.speakingState === "listening",
-        );
+    setVolume(volume: number, bands?: readonly number[]) {
+      targetVolume = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0));
+      if (bands && bands.length >= WAVE_BAND_COUNT) {
+        for (let i = 0; i < WAVE_BAND_COUNT; i += 1) {
+          const v = bands[i];
+          targetBands[i] = Math.max(0, Math.min(1, Number.isFinite(v) ? v : targetVolume));
+        }
+      } else {
+        for (let i = 0; i < WAVE_BAND_COUNT; i += 1) {
+          targetBands[i] = targetVolume;
+        }
       }
     },
     destroy: unmount,

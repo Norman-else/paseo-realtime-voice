@@ -93,7 +93,7 @@ export interface VoiceRuntimeDriver {
       done: boolean;
     }) => void;
     onToolActivity: (toolName: string | null) => void;
-    onVolume?: (volume: number) => void;
+    onVolume?: (volume: number, bands?: readonly number[]) => void;
     onError: (message: string) => void;
     onClosed: (reason?: string) => void;
   }): Promise<ActiveVoiceDriverHandle>;
@@ -102,7 +102,7 @@ export interface VoiceRuntimeDriver {
     onReady: () => void;
     onDelta: (itemId: string, delta: string) => void;
     onCompleted: (itemId: string, text: string) => void;
-    onVolume?: (volume: number) => void;
+    onVolume?: (volume: number, bands?: readonly number[]) => void;
     onError: (message: string) => void;
     onClosed: (reason?: string) => void;
   }): Promise<ActiveDictationDriverHandle>;
@@ -110,7 +110,7 @@ export interface VoiceRuntimeDriver {
     mode: "voice" | "dictation";
     shouldSuppressUplink: () => boolean;
     onAudioChunkBase64: (audioBase64: string) => void;
-    onVolume?: (volume: number) => void;
+    onVolume?: (volume: number, bands?: readonly number[]) => void;
     onError: (message: string) => void;
   }): Promise<WsAudioBridgeHandle>;
 }
@@ -144,7 +144,7 @@ function formatWebRtcAnnouncement(event: VoiceAgentEvent): string {
 
 export class VoiceController {
   private readonly listeners = new Set<() => void>();
-  private readonly volumeListeners = new Set<(volume: number) => void>();
+  private readonly volumeListeners = new Set<(volume: number, bands?: readonly number[]) => void>();
   private settings: RealtimeSettingsValues = DEFAULT_REALTIME_SETTINGS;
   private snapshot: VoiceStoreSnapshot;
   private readonly trackedAgentIds = new Set<string>();
@@ -159,6 +159,9 @@ export class VoiceController {
   private activeWsSessionId: string | null = null;
   private releaseAudioOwner: (() => void) | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private voiceEndTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingVoiceEnd = false;
+  private voiceEndArmedAt = 0;
   private pendingAnnouncements: VoiceAgentEvent[] = [];
   private disposed = false;
   private callAttemptId = 0;
@@ -210,18 +213,20 @@ export class VoiceController {
     };
   };
 
-  subscribeVolume = (listener: (volume: number) => void): (() => void) => {
+  subscribeVolume = (
+    listener: (volume: number, bands?: readonly number[]) => void,
+  ): (() => void) => {
     this.volumeListeners.add(listener);
     return () => {
       this.volumeListeners.delete(listener);
     };
   };
 
-  private emitVolume(volume: number) {
+  private emitVolume(volume: number, bands?: readonly number[]) {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0));
     for (const listener of this.volumeListeners) {
       try {
-        listener(clamped);
+        listener(clamped, bands);
       } catch {
         // isolate subscriber errors
       }
@@ -290,6 +295,44 @@ export class VoiceController {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+  }
+
+  private clearVoiceEndTimer() {
+    this.pendingVoiceEnd = false;
+    this.voiceEndArmedAt = 0;
+    if (this.voiceEndTimer !== null) {
+      clearTimeout(this.voiceEndTimer);
+      this.voiceEndTimer = null;
+    }
+  }
+
+  private scheduleVoiceEnd() {
+    this.clearVoiceEndTimer();
+    this.pendingVoiceEnd = true;
+    this.voiceEndArmedAt = Date.now();
+    // Hard cap so the UI always closes promptly even if the model keeps speaking or stalls.
+    this.voiceEndTimer = setTimeout(() => {
+      this.voiceEndTimer = null;
+      if (this.pendingVoiceEnd && this.snapshot.callStatus !== "idle") {
+        this.pendingVoiceEnd = false;
+        void this.stopCall();
+      }
+    }, 2500);
+  }
+
+  private maybeFinishPendingVoiceEnd(speakingState: VoiceSpeakingState) {
+    if (!this.pendingVoiceEnd || speakingState !== "idle") return;
+    if (Date.now() - this.voiceEndArmedAt < 120) return;
+    if (this.voiceEndTimer !== null) {
+      clearTimeout(this.voiceEndTimer);
+    }
+    this.voiceEndTimer = setTimeout(() => {
+      this.voiceEndTimer = null;
+      if (this.pendingVoiceEnd && this.snapshot.callStatus !== "idle") {
+        this.pendingVoiceEnd = false;
+        void this.stopCall();
+      }
+    }, 180);
   }
 
   private resetIdleTimer() {
@@ -501,6 +544,9 @@ export class VoiceController {
               watcherChanged = true;
             }
             if (watcherChanged) this.restartWebRtcWatcher();
+            if (result.endVoiceSession) {
+              this.scheduleVoiceEnd();
+            }
             this.pushTranscript({
               role: "tool",
               itemId: `tool_${callId}`,
@@ -523,7 +569,11 @@ export class VoiceController {
             this.update({ speakingState });
             this.resetIdleTimer();
             if (speakingState === "idle") {
-              this.flushPendingAnnouncements();
+              if (this.pendingVoiceEnd) {
+                this.maybeFinishPendingVoiceEnd(speakingState);
+              } else {
+                this.flushPendingAnnouncements();
+              }
             }
           },
           onTranscript: (ev) => {
@@ -535,8 +585,8 @@ export class VoiceController {
             this.update({ activeTool: toolName });
             this.resetIdleTimer();
           },
-          onVolume: (v) => {
-            if (!isStale()) this.emitVolume(v);
+          onVolume: (v, bands) => {
+            if (!isStale()) this.emitVolume(v, bands);
           },
           onError: (message) => {
             if (isStale()) return;
@@ -565,8 +615,8 @@ export class VoiceController {
             if (isStale() || this.activeWsSessionId !== sessionId) return;
             void this.deps.rpc(wsSendAudioRpc, { sessionId, audioBase64 }).catch(() => {});
           },
-          onVolume: (v) => {
-            if (!isStale()) this.emitVolume(v);
+          onVolume: (v, bands) => {
+            if (!isStale()) this.emitVolume(v, bands);
           },
           onError: (message) => {
             if (isStale()) return;
@@ -601,6 +651,10 @@ export class VoiceController {
                 this.update({ speakingState: event.speakingState });
                 bridge.setAssistantSpeaking(event.speakingState === "speaking");
                 this.resetIdleTimer();
+                this.maybeFinishPendingVoiceEnd(event.speakingState);
+                break;
+              case "end_session":
+                this.scheduleVoiceEnd();
                 break;
               case "audio":
                 bridge.enqueuePcm16Base64(event.pcm16Base64);
@@ -687,6 +741,7 @@ export class VoiceController {
 
   private async teardownCallResources() {
     this.clearIdleTimer();
+    this.clearVoiceEndTimer();
     this.pendingAnnouncements = [];
 
     if (this.activeWatcherSub) {
@@ -1000,8 +1055,8 @@ export class VoiceController {
             this.dictationLiveDelta = "";
             this.refreshDictationPreview();
           },
-          onVolume: (v) => {
-            if (!isStale()) this.emitVolume(v);
+          onVolume: (v, bands) => {
+            if (!isStale()) this.emitVolume(v, bands);
           },
           onError: (message) => {
             if (isStale()) return;
@@ -1028,8 +1083,8 @@ export class VoiceController {
             if (isStale() || this.activeWsSessionId !== sessionId) return;
             void this.deps.rpc(wsSendAudioRpc, { sessionId, audioBase64 }).catch(() => {});
           },
-          onVolume: (v) => {
-            if (!isStale()) this.emitVolume(v);
+          onVolume: (v, bands) => {
+            if (!isStale()) this.emitVolume(v, bands);
           },
           onError: (message) => {
             if (isStale()) return;

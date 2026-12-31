@@ -167,6 +167,7 @@ function buildSystemInstructions(
       "You can also inspect other workspaces/agents, switch focus with set_focus_agent, queue or steer prompts with send_agent_prompt, and start new agents with create_agent.",
       "Default to behavior='queue' when sending prompts to a busy agent unless the user explicitly asks to interrupt or steer immediately.",
       "Never claim you approved a permission request — report pending permissions clearly and tell the user to approve or deny them in the Paseo UI.",
+      "When the user asks to exit voice mode, close the voice interface, hang up, or stop listening (e.g. '退出语音模式', '关闭语音', '挂断', 'stop voice mode'), immediately call end_voice_session and reply with at most 1-2 short words (or silence) so the voice UI closes right away.",
     ].join(" "),
   ];
 

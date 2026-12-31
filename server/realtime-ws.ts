@@ -380,6 +380,9 @@ export class RealtimeWsManager {
                 agentTitle: result.newFocusedAgentTitle ?? result.newFocusedAgentId,
               });
             }
+            if (result.endVoiceSession) {
+              safePush({ type: "end_session" });
+            }
             finishOneTool(result.outputJson, `Completed ${name}`);
           })
           .catch((err) => {

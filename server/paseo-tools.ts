@@ -123,6 +123,18 @@ export const REALTIME_TOOL_DEFINITIONS: RealtimeToolDefinition[] = [
       properties: {},
     },
   },
+  {
+    type: "function",
+    name: "end_voice_session",
+    description:
+      "Immediately exit and close the current Realtime Voice mode session when the user asks to exit voice mode, close the voice interface, hang up, or stop listening (e.g. '退出语音模式', '关闭语音', '挂断', '停止语音', 'exit voice mode').",
+    parameters: {
+      type: "object",
+      properties: {
+        reason: { type: "string", description: "Optional brief reason." },
+      },
+    },
+  },
 ];
 
 export interface ExecutePaseoToolResult {
@@ -130,6 +142,7 @@ export interface ExecutePaseoToolResult {
   newFocusedAgentId?: string;
   newFocusedAgentTitle?: string;
   trackedAgentId?: string;
+  endVoiceSession?: boolean;
 }
 
 function serializeBounded(payload: unknown): string {
@@ -444,6 +457,13 @@ export async function executePaseoTool(
             permissions: summarizePermissions(a.pendingPermissions),
           }));
         return { outputJson: serializeBounded({ ok: true, items }) };
+      }
+
+      case "end_voice_session": {
+        return {
+          outputJson: JSON.stringify({ ok: true, ending: true }),
+          endVoiceSession: true,
+        };
       }
 
       default:

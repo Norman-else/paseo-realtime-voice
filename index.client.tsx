@@ -61,8 +61,8 @@ export default function contribute(client: PluginClientContext) {
   const stopOverlaySnap = controller.subscribe(() => {
     nativeOverlay.render(controller.getSnapshot());
   });
-  const stopOverlayVol = controller.subscribeVolume((volume) => {
-    nativeOverlay.setVolume(volume);
+  const stopOverlayVol = controller.subscribeVolume((volume, bands) => {
+    nativeOverlay.setVolume(volume, bands);
   });
 
   // Hydrate persisted host settings immediately so native button takeover works right at startup.

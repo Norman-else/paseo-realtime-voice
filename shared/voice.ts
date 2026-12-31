@@ -57,6 +57,7 @@ export const executeToolRpc = defineRpc({
     newFocusedAgentId: z.string().optional(),
     newFocusedAgentTitle: z.string().optional(),
     trackedAgentId: z.string().optional(),
+    endVoiceSession: z.boolean().optional(),
   }),
 });
 
@@ -106,6 +107,9 @@ export const wsDownstreamEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("barge_in"),
+  }),
+  z.object({
+    type: z.literal("end_session"),
   }),
   z.object({
     type: z.literal("notice"),
