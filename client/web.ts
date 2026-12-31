@@ -367,11 +367,20 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
 
       const pc = new RTCPeerConnection();
       let remoteAudioEl: MinimalAudioElement | null = null;
+      let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
       let closed = false;
+
+      const clearDisconnectTimer = () => {
+        if (disconnectTimer !== null) {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+        }
+      };
 
       const close = async () => {
         if (closed) return;
         closed = true;
+        clearDisconnectTimer();
         meter.close();
         try {
           dc.close();
@@ -423,6 +432,11 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
 
       dc.onopen = () => {
         fireReady();
+      };
+
+      dc.onclose = () => {
+        if (closed) return;
+        opts.onClosed("Realtime data channel closed.");
       };
 
       dc.onmessage = (ev) => {
@@ -545,15 +559,20 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         if (closed) return;
         const state = pc.connectionState;
         if (state === "connected") {
+          clearDisconnectTimer();
           fireReady();
         } else if (state === "failed" || state === "closed") {
+          clearDisconnectTimer();
           opts.onClosed("WebRTC connection ended.");
         } else if (state === "disconnected") {
-          setTimeout(() => {
+          clearDisconnectTimer();
+          // Allow 15s for transient Wi-Fi / VPN / ICE consent recovery before ending the call.
+          disconnectTimer = setTimeout(() => {
+            disconnectTimer = null;
             if (!closed && (pc.connectionState === "disconnected" || pc.connectionState === "failed")) {
               opts.onClosed("WebRTC connection lost (network or sleep).");
             }
-          }, 3000);
+          }, 15_000);
         }
       };
 
@@ -1180,6 +1199,7 @@ export function createNativeComposerOverlay(actions: {
   onAcceptDictation: (send: boolean) => void;
   onToggleMute: () => void;
   onStopCall: () => void;
+  onReconnectCall: () => void;
   onInterrupt: () => void;
   onOpenConsole: () => void;
   onOpenSettings: () => void;
@@ -1218,12 +1238,11 @@ export function createNativeComposerOverlay(actions: {
   let meterBars: MinimalDomElement[] = [];
   let timerEl: MinimalDomElement | null = null;
   let previewEl: MinimalDomElement | null = null;
-  let voiceStatusEl: MinimalDomElement | null = null;
   let voiceCaptionEl: MinimalDomElement | null = null;
   let resizeObserver: { observe(el: MinimalDomElement): void; disconnect(): void } | null = null;
   let durationInterval: ReturnType<typeof setInterval> | null = null;
   let keydownAttached = false;
-  let currentMode: "none" | "dictation" | "voice" | "error" = "none";
+  let currentMode: "none" | "dictation" | "voice" | "error" | "notice" = "none";
   let renderedKey = "";
   let suppressed = false;
   let lastSnapshot: VoiceStoreSnapshot | null = null;
@@ -1232,7 +1251,7 @@ export function createNativeComposerOverlay(actions: {
   const positionRoot = () => {
     if (!rootEl) return;
     let target = anchorEl;
-    if (!target || !target.isConnected) {
+    if (!target || !target.isConnected || target.getBoundingClientRect().width < 200) {
       target = findVisibleComposerBox();
       anchorEl = target;
     }
@@ -1299,7 +1318,6 @@ export function createNativeComposerOverlay(actions: {
     meterBars = [];
     timerEl = null;
     previewEl = null;
-    voiceStatusEl = null;
     voiceCaptionEl = null;
     currentMode = "none";
     renderedKey = "";
@@ -1426,29 +1444,15 @@ export function createNativeComposerOverlay(actions: {
       !isVoice &&
       Boolean(snap.error) &&
       (snap.callStatus === "error" || snap.dictationStatus === "error");
+    const isNotice = !isDictation && !isVoice && !isError && Boolean(snap.disconnectNotice);
 
-    if (suppressed || (!isDictation && !isVoice && !isError)) {
+    if (suppressed || (!isDictation && !isVoice && !isError && !isNotice)) {
       unmount();
       return;
     }
 
     ensureMounted();
     if (!rootEl) return;
-
-    const getVoiceStatusText = (s: VoiceStoreSnapshot) =>
-      s.callStatus === "connecting"
-        ? "Connecting to GPT Realtime..."
-        : s.muted
-          ? "Muted · GPT Realtime"
-          : s.activeTool
-            ? `Running ${s.activeTool}...`
-            : s.speakingState === "speaking"
-              ? "Speaking"
-              : s.speakingState === "listening"
-                ? "Listening"
-                : s.speakingState === "thinking"
-                  ? "Thinking..."
-                  : `GPT Realtime · ${s.focusedAgentTitle ?? "Global"}`;
 
     if (isDictation) {
       const nextKey = `dictation:${snap.dictationStatus}`;
@@ -1468,7 +1472,6 @@ export function createNativeComposerOverlay(actions: {
         meterBars = [];
         timerEl = null;
         previewEl = null;
-        voiceStatusEl = null;
         voiceCaptionEl = null;
 
         rootEl.style.backgroundColor = colors.accent;
@@ -1638,14 +1641,13 @@ export function createNativeComposerOverlay(actions: {
         meterBars = [];
         timerEl = null;
         previewEl = null;
-        voiceStatusEl = null;
         voiceCaptionEl = null;
 
         rootEl.style.backgroundColor = colors.surface1;
         rootEl.style.border = `1px solid ${colors.border}`;
         rootEl.style.color = colors.foreground;
 
-        // Left + Center: 3-bar VolumeMeter + subtle single-line live caption/status
+        // Center: 3-bar VolumeMeter + optional single-line live caption (no title header)
         const center = document!.createElement("div");
         Object.assign(center.style, {
           flex: "1",
@@ -1659,44 +1661,25 @@ export function createNativeComposerOverlay(actions: {
 
         center.appendChild(createMeterElement(colors.foreground));
 
-        const info = document!.createElement("div");
-        Object.assign(info.style, {
-          minWidth: "0",
-          maxWidth: "70%",
-          display: "flex",
-          flexDirection: "column",
-          gap: "2px",
-          cursor: "pointer",
-        });
-        info.title = "Open Realtime Voice Console";
-        info.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          actions.onOpenConsole();
-        });
-
-        voiceStatusEl = document!.createElement("div");
-        Object.assign(voiceStatusEl.style, {
-          fontSize: "13px",
-          fontWeight: "600",
-          color: colors.foreground,
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-        });
-        info.appendChild(voiceStatusEl);
-
         voiceCaptionEl = document!.createElement("div");
         Object.assign(voiceCaptionEl.style, {
-          fontSize: "12px",
+          minWidth: "0",
+          maxWidth: "74%",
+          fontSize: "13px",
           color: colors.foregroundMuted,
           whiteSpace: "nowrap",
           overflow: "hidden",
           textOverflow: "ellipsis",
+          cursor: "pointer",
           display: "none",
         });
-        info.appendChild(voiceCaptionEl);
+        voiceCaptionEl.title = "Open Realtime Voice Console";
+        voiceCaptionEl.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          actions.onOpenConsole();
+        });
+        center.appendChild(voiceCaptionEl);
 
-        center.appendChild(info);
         rootEl.appendChild(center);
 
         // Right: Expand console (subtle) + Mute (44x44) + Stop (44x44 red square)
@@ -1752,13 +1735,16 @@ export function createNativeComposerOverlay(actions: {
         rootEl.appendChild(right);
       }
 
-      if (voiceStatusEl) {
-        voiceStatusEl.textContent = getVoiceStatusText(snap);
-      }
       if (voiceCaptionEl) {
         const latest = snap.transcript[snap.transcript.length - 1];
-        if (latest?.text) {
-          voiceCaptionEl.textContent = latest.text;
+        const lineText =
+          snap.callStatus === "connecting"
+            ? "Connecting..."
+            : snap.activeTool
+              ? `Running ${snap.activeTool}...`
+              : latest?.text ?? "";
+        if (lineText) {
+          voiceCaptionEl.textContent = lineText;
           voiceCaptionEl.style.display = "block";
         } else {
           voiceCaptionEl.textContent = "";
@@ -1774,6 +1760,78 @@ export function createNativeComposerOverlay(actions: {
       return;
     }
 
+    if (isNotice) {
+      const nextNoticeKey = `notice:${snap.disconnectNotice ?? ""}`;
+      currentMode = "notice";
+      if (renderedKey === nextNoticeKey) return;
+      renderedKey = nextNoticeKey;
+      rootEl.innerHTML = "";
+      meterBars = [];
+      timerEl = null;
+      previewEl = null;
+      voiceCaptionEl = null;
+
+      rootEl.style.backgroundColor = colors.surface1;
+      rootEl.style.border = `1px solid ${colors.border}`;
+      rootEl.style.color = colors.foreground;
+
+      const msg = document!.createElement("div");
+      Object.assign(msg.style, {
+        flex: "1",
+        minWidth: "0",
+        fontSize: "13px",
+        color: colors.foregroundMuted,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+      });
+      msg.textContent = snap.disconnectNotice ?? "Voice call disconnected.";
+      msg.title = snap.disconnectNotice ?? "";
+      rootEl.appendChild(msg);
+
+      const actionsRow = document!.createElement("div");
+      Object.assign(actionsRow.style, {
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: "8px",
+        flexShrink: "0",
+      });
+
+      const reconnectBtn = document!.createElement("button");
+      reconnectBtn.setAttribute("type", "button");
+      reconnectBtn.setAttribute("class", "paseo-rt-btn");
+      Object.assign(reconnectBtn.style, {
+        padding: "6px 12px",
+        borderRadius: "8px",
+        backgroundColor: colors.accent,
+        color: colors.accentForeground,
+        fontSize: "12px",
+        fontWeight: "600",
+        border: "none",
+      });
+      reconnectBtn.textContent = "Reconnect";
+      reconnectBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        actions.onReconnectCall();
+      });
+      actionsRow.appendChild(reconnectBtn);
+
+      actionsRow.appendChild(
+        makeCircleButton({
+          size: 32,
+          bg: colors.surface2,
+          color: colors.foregroundMuted,
+          svg: SVG_X,
+          title: "Dismiss",
+          onClick: actions.onDismissError,
+        }),
+      );
+
+      rootEl.appendChild(actionsRow);
+      return;
+    }
+
     // Compact inline error bar (replaces Popover errors)
     const nextErrorKey = `error:${snap.error ?? ""}`;
     currentMode = "error";
@@ -1783,7 +1841,6 @@ export function createNativeComposerOverlay(actions: {
     meterBars = [];
     timerEl = null;
     previewEl = null;
-    voiceStatusEl = null;
     voiceCaptionEl = null;
 
     rootEl.style.backgroundColor = colors.surface1;

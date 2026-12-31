@@ -439,4 +439,38 @@ describe("VoiceController", () => {
     assert.deepEqual(sentPrompts, [{ agentId: "ag_42", prompt: "Prefix: ship the fix" }]);
     await controller.dispose();
   });
+
+  test("sets disconnectNotice on unexpected disconnect or idle timeout, but leaves it null on manual stopCall", async () => {
+    const fake = createFakeDriver();
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: async () => ({}) as any,
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+      getFocusedComposer: () => null,
+    });
+
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS, idleTimeoutMinutes: 0 });
+    await controller.startCall({ focusedAgentId: "ag_1" });
+    assert.equal(controller.getSnapshot().disconnectNotice, null);
+
+    // Unexpected disconnect from WebRTC driver
+    fake.getCallbacks().onClosed("WebRTC connection lost (network or sleep).");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(controller.getSnapshot().callStatus, "idle");
+    assert.equal(
+      controller.getSnapshot().disconnectNotice,
+      "WebRTC connection lost (network or sleep).",
+    );
+
+    // Starting a new call clears disconnectNotice
+    await controller.startCall({ focusedAgentId: "ag_1" });
+    assert.equal(controller.getSnapshot().disconnectNotice, null);
+
+    // Manual stopCall leaves disconnectNotice null
+    await controller.stopCall();
+    assert.equal(controller.getSnapshot().disconnectNotice, null);
+    await controller.dispose();
+  });
 });

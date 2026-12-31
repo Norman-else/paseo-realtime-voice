@@ -44,6 +44,14 @@ export default function contribute(client: PluginClientContext) {
     onAcceptDictation: (send) => void controller.acceptDictation({ send }),
     onToggleMute: () => controller.toggleMute(),
     onStopCall: () => void controller.stopCall(),
+    onReconnectCall: () => {
+      const target = controller.getLatestTabTarget();
+      void controller.startCall({
+        focusedAgentId: target.agentId,
+        focusedAgentTitle: target.title,
+        workspaceId: target.workspaceId,
+      });
+    },
     onInterrupt: () => controller.interrupt(),
     onOpenConsole: () => client.openScreen({ screenId: "console" }),
     onOpenSettings: () => client.openSettings("settings"),

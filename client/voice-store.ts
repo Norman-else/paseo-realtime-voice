@@ -47,6 +47,7 @@ export interface VoiceStoreSnapshot {
   activeTool: string | null;
   transcript: readonly TranscriptEntry[];
   lastNotice: string | null;
+  disconnectNotice: string | null;
   error: string | null;
   isWebSupported: boolean;
   nativeTakeoverActive: boolean;
@@ -192,6 +193,7 @@ export class VoiceController {
       activeTool: null,
       transcript: [],
       lastNotice: null,
+      disconnectNotice: null,
       error: null,
       isWebSupported: deps.driver.isSupported(),
       nativeTakeoverActive:
@@ -431,6 +433,7 @@ export class VoiceController {
       activeTool: null,
       error: null,
       lastNotice: null,
+      disconnectNotice: null,
     });
 
     const isStale = () => this.disposed || this.callAttemptId !== attempt;
@@ -752,6 +755,7 @@ export class VoiceController {
       muted: false,
       speakingState: "idle",
       activeTool: null,
+      disconnectNotice: notice ?? null,
       ...(notice ? { lastNotice: notice } : {}),
     });
   }
@@ -950,6 +954,7 @@ export class VoiceController {
       dictationStatus: "connecting",
       dictationStartedAt: null,
       dictationPreview: "",
+      disconnectNotice: null,
       error: null,
     });
     const isStale = () => this.disposed || this.dictationAttemptId !== attempt;
@@ -1205,13 +1210,14 @@ export class VoiceController {
   clearError(): void {
     this.update({
       error: null,
+      disconnectNotice: null,
       ...(this.snapshot.callStatus === "error" ? { callStatus: "idle" } : {}),
       ...(this.snapshot.dictationStatus === "error" ? { dictationStatus: "idle" } : {}),
     });
   }
 
   clearTranscript(): void {
-    this.update({ transcript: [], lastNotice: null, error: null });
+    this.update({ transcript: [], lastNotice: null, disconnectNotice: null, error: null });
   }
 
   async dispose(): Promise<void> {
