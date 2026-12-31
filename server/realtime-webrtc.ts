@@ -31,11 +31,8 @@ export async function exchangeWebRtcSdp(input: {
   const timeoutMs = input.timeoutMs ?? 15_000;
 
   const formData = new FormData();
-  formData.append("sdp", new Blob([input.sdpOffer], { type: "application/sdp" }));
-  formData.append(
-    "session",
-    new Blob([JSON.stringify(input.sessionConfig)], { type: "application/json" }),
-  );
+  formData.set("sdp", input.sdpOffer);
+  formData.set("session", JSON.stringify(input.sessionConfig));
 
   let response: Response;
   try {

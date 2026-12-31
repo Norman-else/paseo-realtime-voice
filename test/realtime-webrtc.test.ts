@@ -15,10 +15,12 @@ describe("exchangeWebRtcSdp", () => {
       capturedAuth = headers.get("authorization") ?? "";
       const body = init?.body as FormData;
       assert.ok(body instanceof FormData, "body should be FormData");
-      const sdpPart = body.get("sdp") as Blob;
-      const sessionPart = body.get("session") as Blob;
-      capturedSdp = await sdpPart.text();
-      capturedSession = await sessionPart.text();
+      const sdpPart = body.get("sdp");
+      const sessionPart = body.get("session");
+      assert.equal(typeof sdpPart, "string", "sdp must be a plain form field string, not a Blob/File");
+      assert.equal(typeof sessionPart, "string", "session must be a plain JSON string, not a Blob/File");
+      capturedSdp = sdpPart as string;
+      capturedSession = sessionPart as string;
       return new Response("v=0\r\ns=answer\r\n", {
         status: 201,
         headers: {
