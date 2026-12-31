@@ -17,7 +17,7 @@ export const voiceAgentEventSchema = z.object({
 export type VoiceAgentEvent = z.infer<typeof voiceAgentEventSchema>;
 
 export const webrtcConnectRpc = defineRpc({
-  name: "voice.webrtcConnect",
+  name: "voice.webrtc.connect",
   permissions: ["workspace.write"],
   input: z.object({
     sdpOffer: z.string().min(1),
@@ -32,7 +32,7 @@ export const webrtcConnectRpc = defineRpc({
 });
 
 export const webrtcDictationConnectRpc = defineRpc({
-  name: "voice.webrtcDictationConnect",
+  name: "voice.webrtc.dictation_connect",
   permissions: ["workspace.write"],
   input: z.object({
     sdpOffer: z.string().min(1),
@@ -44,7 +44,7 @@ export const webrtcDictationConnectRpc = defineRpc({
 });
 
 export const executeToolRpc = defineRpc({
-  name: "voice.executeTool",
+  name: "voice.execute_tool",
   permissions: ["workspace.write"],
   input: z.object({
     callId: z.string(),
@@ -61,7 +61,7 @@ export const executeToolRpc = defineRpc({
 });
 
 export const watchEventsSub = defineSubscription({
-  name: "voice.watchEvents",
+  name: "voice.watch_events",
   permissions: ["workspace.write"],
   input: z.object({
     focusedAgentId: z.string().optional(),
@@ -123,7 +123,7 @@ export const wsDownstreamEventSchema = z.discriminatedUnion("type", [
 export type WsDownstreamEvent = z.infer<typeof wsDownstreamEventSchema>;
 
 export const wsSessionSub = defineSubscription({
-  name: "voice.wsSession",
+  name: "voice.ws.session",
   permissions: ["workspace.write"],
   input: z.object({
     sessionId: z.string().min(1),
@@ -158,7 +158,7 @@ export const dictationDownstreamEventSchema = z.discriminatedUnion("type", [
 export type DictationDownstreamEvent = z.infer<typeof dictationDownstreamEventSchema>;
 
 export const wsDictationSessionSub = defineSubscription({
-  name: "voice.wsDictationSession",
+  name: "voice.ws.dictation_session",
   permissions: ["workspace.write"],
   input: z.object({
     sessionId: z.string().min(1),
@@ -167,7 +167,7 @@ export const wsDictationSessionSub = defineSubscription({
 });
 
 export const wsSendAudioRpc = defineRpc({
-  name: "voice.wsSendAudio",
+  name: "voice.ws.send_audio",
   permissions: ["workspace.write"],
   input: z.object({
     sessionId: z.string().min(1),
@@ -195,7 +195,7 @@ export const wsControlCommandSchema = z.discriminatedUnion("action", [
 export type WsControlCommand = z.infer<typeof wsControlCommandSchema>;
 
 export const wsControlRpc = defineRpc({
-  name: "voice.wsControl",
+  name: "voice.ws.control",
   permissions: ["workspace.write"],
   input: z.object({
     sessionId: z.string().min(1),
