@@ -22,6 +22,7 @@ import { createSettingsScreen } from "./client/settings-screen";
 import { VoiceController } from "./client/voice-store";
 import {
   createNativeComposerOverlay,
+  createRunningVoiceSlotButton,
   createWebVoiceRuntimeDriver,
   installNativeButtonTakeover,
 } from "./client/web";
@@ -58,8 +59,35 @@ export default function contribute(client: PluginClientContext) {
     onDismissError: () => controller.clearError(),
   });
 
+  const runningVoiceSlot = createRunningVoiceSlotButton({
+    shouldShow: () => {
+      const cfg = controller.getSettings();
+      const snap = controller.getSnapshot();
+      const overlayOpen =
+        snap.callStatus !== "idle" ||
+        snap.dictationStatus !== "idle" ||
+        Boolean(snap.disconnectNotice) ||
+        Boolean(snap.error);
+      return (
+        cfg.takeoverNativeVoiceMode &&
+        !overlayOpen &&
+        client.composers({ focused: true }).length > 0
+      );
+    },
+    onPress: (composerAnchorEl) => {
+      nativeOverlay.setAnchor(composerAnchorEl);
+      const target = controller.getLatestTabTarget();
+      void controller.toggleCall({
+        focusedAgentId: target.agentId,
+        focusedAgentTitle: target.title,
+        workspaceId: target.workspaceId,
+      });
+    },
+  });
+
   const stopOverlaySnap = controller.subscribe(() => {
     nativeOverlay.render(controller.getSnapshot());
+    runningVoiceSlot.sync();
   });
   const stopOverlayVol = controller.subscribeVolume((volume, bands) => {
     nativeOverlay.setVolume(volume, bands);
@@ -113,7 +141,10 @@ export default function contribute(client: PluginClientContext) {
   const ConsoleScreen = createVoiceConsoleScreen(
     controller,
     (id) => client.openSettings(id),
-    (visible) => nativeOverlay.setSuppressed(visible),
+    (visible) => {
+      nativeOverlay.setSuppressed(visible);
+      runningVoiceSlot.setSuppressed(visible);
+    },
   );
   const SettingsScreen = createSettingsScreen(controller);
 
@@ -125,10 +156,16 @@ export default function contribute(client: PluginClientContext) {
   }: PluginComposerPillItemProps) {
     const snap = useVoiceSnapshot(controller);
     const agentTitle = useAgent(agentId, (a) => a.title ?? a.id);
+    const agentStatus = useAgent(agentId, (a) => a.status);
 
     useEffect(() => {
       nativeOverlay.setTheme(theme.colors);
+      runningVoiceSlot.setTheme(theme.colors);
     }, [theme.colors]);
+
+    useEffect(() => {
+      runningVoiceSlot.sync();
+    }, [agentStatus]);
 
     useEffect(() => {
       const unregister = controller.registerVisibleAgentTab(
@@ -136,7 +173,10 @@ export default function contribute(client: PluginClientContext) {
         workspaceId,
         agentTitle ?? undefined,
       );
-      const timer = setTimeout(() => nativeOverlay.reposition(), 0);
+      const timer = setTimeout(() => {
+        nativeOverlay.reposition();
+        runningVoiceSlot.sync();
+      }, 0);
       return () => {
         clearTimeout(timer);
         unregister();
@@ -188,6 +228,7 @@ export default function contribute(client: PluginClientContext) {
     const snap = useVoiceSnapshot(controller);
     useEffect(() => {
       nativeOverlay.setTheme(theme.colors);
+      runningVoiceSlot.setTheme(theme.colors);
     }, [theme.colors]);
     const isLive = snap.callStatus === "connected" || snap.callStatus === "connecting";
     const isDictating = snap.dictationStatus === "listening" || snap.dictationStatus === "connecting";
@@ -215,6 +256,7 @@ export default function contribute(client: PluginClientContext) {
     const snap = useVoiceSnapshot(controller);
     useEffect(() => {
       nativeOverlay.setTheme(theme.colors);
+      runningVoiceSlot.setTheme(theme.colors);
     }, [theme.colors]);
     const isLive = snap.callStatus === "connected" || snap.callStatus === "connecting";
     return (
@@ -344,6 +386,7 @@ export default function contribute(client: PluginClientContext) {
     stopTakeover();
     stopOverlaySnap();
     stopOverlayVol();
+    runningVoiceSlot.destroy();
     nativeOverlay.destroy();
     for (const remove of removers.reverse()) {
       try {

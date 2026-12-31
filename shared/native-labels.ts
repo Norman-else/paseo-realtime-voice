@@ -36,6 +36,29 @@ export const NATIVE_DICTATION_LABELS = new Set<string>([
   "توقف عن الإملاء", // ar
 ]);
 
+export const NATIVE_STOP_AGENT_LABELS = new Set<string>([
+  "Stop agent",
+  "Canceling agent", // en
+  "停止智能体",
+  "正在取消智能体", // zh-CN
+  "エージェントを停止",
+  "エージェントをキャンセル中", // ja
+  "에이전트 중지",
+  "에이전트 취소 중", // ko
+  "detener agente",
+  "Agente de cancelación", // es
+  "Arrêter l’agent",
+  "Arrêter l'agent",
+  "Annulation de l’agent…",
+  "Annulation de l'agent…", // fr
+  "Parar agente",
+  "Cancelando agente", // pt-BR
+  "Остановить агента",
+  "Отменить агента", // ru
+  "توقف الوكيل",
+  "وكيل الإلغاء", // ar
+]);
+
 export type NativeComposerButtonKind = "voice_mode" | "dictation";
 
 export function classifyNativeButtonLabel(
@@ -46,4 +69,9 @@ export function classifyNativeButtonLabel(
   if (NATIVE_VOICE_MODE_LABELS.has(trimmed)) return "voice_mode";
   if (NATIVE_DICTATION_LABELS.has(trimmed)) return "dictation";
   return null;
+}
+
+export function isNativeStopAgentLabel(label: string | null | undefined): boolean {
+  if (!label) return false;
+  return NATIVE_STOP_AGENT_LABELS.has(label.trim());
 }

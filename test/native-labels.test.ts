@@ -1,6 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { classifyNativeButtonLabel } from "../shared/native-labels";
+import { classifyNativeButtonLabel, isNativeStopAgentLabel } from "../shared/native-labels";
 import { encodePcm16Base64, decodePcm16Base64, downsampleFloat32ToInt16 } from "../client/pcm";
 
 describe("classifyNativeButtonLabel", () => {
@@ -60,6 +60,37 @@ describe("classifyNativeButtonLabel", () => {
       null,
     ]) {
       assert.equal(classifyNativeButtonLabel(label), null, `must reject: ${String(label)}`);
+    }
+  });
+
+  test("isNativeStopAgentLabel recognizes Stop/Canceling agent labels across all 9 Paseo locales", () => {
+    for (const label of [
+      "Stop agent",
+      "Canceling agent",
+      "停止智能体",
+      "正在取消智能体",
+      "エージェントを停止",
+      "에이전트 중지",
+      "detener agente",
+      "Arrêter l’agent",
+      "Parar agente",
+      "Остановить агента",
+      "توقف الوكيل",
+    ]) {
+      assert.equal(isNativeStopAgentLabel(label), true, `expected stop label for ${label}`);
+    }
+    for (const nonStop of [
+      "Enable Voice mode",
+      "启用语音模式",
+      "Start dictation",
+      "开始听写",
+      "Send message",
+      "Queue message",
+      "",
+      null,
+      undefined,
+    ]) {
+      assert.equal(isNativeStopAgentLabel(nonStop), false, `must not match stop label: ${String(nonStop)}`);
     }
   });
 });

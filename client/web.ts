@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Platform } from "react-native";
-import { classifyNativeButtonLabel } from "../shared/native-labels";
+import { classifyNativeButtonLabel, isNativeStopAgentLabel } from "../shared/native-labels";
 import { decodePcm16Base64, downsampleFloat32ToInt16, encodePcm16Base64 } from "./pcm";
 import {
   WAVE_BAND_COUNT,
@@ -174,6 +174,12 @@ declare const requestAnimationFrame: ((cb: (timeMs: number) => void) => number) 
 declare const cancelAnimationFrame: ((id: number) => void) | undefined;
 declare const ResizeObserver:
   | (new (cb: () => void) => { observe(el: MinimalDomElement): void; disconnect(): void })
+  | undefined;
+declare const MutationObserver:
+  | (new (cb: (records: ReadonlyArray<{ target: unknown }>) => void) => {
+      observe(target: MinimalDomElement, opts: Record<string, unknown>): void;
+      disconnect(): void;
+    })
   | undefined;
 declare const RTCPeerConnection: (new (config?: Record<string, unknown>) => MinimalPeerConnection) | undefined;
 declare const AudioContext: (new (opts?: { sampleRate?: number }) => any) | undefined;
@@ -1228,6 +1234,7 @@ const SVG_MIC = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" str
 const SVG_MIC_OFF = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`;
 const SVG_STOP_SQUARE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2.5"/></svg>`;
 const SVG_EXPAND = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>`;
+const SVG_AUDIO_LINES = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>`;
 
 function formatDuration(startedAt: number | null): string {
   if (!startedAt) return "00:00";
@@ -2274,5 +2281,296 @@ export function createNativeComposerOverlay(actions: {
       }
     },
     destroy: unmount,
+  };
+}
+
+export interface RunningVoiceSlotController {
+  setTheme(colors: PluginTheme["colors"]): void;
+  setSuppressed(suppressed: boolean): void;
+  sync(): void;
+  destroy(): void;
+}
+
+/**
+ * When a Paseo coding agent is actively running, Paseo replaces the bottom-right native
+ * Voice Mode button with its red Stop Agent square. This safely reserves a clean gap
+ * between the Dictation (Mic) button and the Stop Agent button (via marginLeft, never
+ * mutating React's child list) and renders a matching circular Voice Mode icon on document.body.
+ * As soon as the agent finishes and Paseo restores its native Voice Mode icon, this hides
+ * immediately and restores original spacing.
+ */
+export function createRunningVoiceSlotButton(opts: {
+  shouldShow: () => boolean;
+  onPress: (composerAnchorEl: unknown) => void;
+}): RunningVoiceSlotController {
+  if (Platform.OS !== "web" || typeof document === "undefined" || !document) {
+    return {
+      setTheme: () => {},
+      setSuppressed: () => {},
+      sync: () => {},
+      destroy: () => {},
+    };
+  }
+
+  ensureOverlayStyles();
+
+  let colors: PluginTheme["colors"] = {
+    surface0: "#111215",
+    surface1: "#191a1f",
+    surface2: "#262830",
+    border: "#343743",
+    foreground: "#f4f5f7",
+    foregroundMuted: "#9ca3af",
+    accent: "#3b82f6",
+    accentForeground: "#ffffff",
+    statusSuccess: "#22c55e",
+    statusWarning: "#f59e0b",
+    statusDanger: "#dc2626",
+  };
+
+  let suppressed = false;
+  let destroyed = false;
+  let syncing = false;
+  let slotBtn: MinimalDomElement | null = null;
+  let activeComposerBox: MinimalDomElement | null = null;
+  let spacedStopEl: MinimalDomElement | null = null;
+  let prevStopMarginLeft = "";
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
+  let observer: { observe(t: MinimalDomElement, o: Record<string, unknown>): void; disconnect(): void } | null = null;
+
+  const restoreSpacedStop = () => {
+    if (spacedStopEl) {
+      try {
+        spacedStopEl.style.marginLeft = prevStopMarginLeft;
+      } catch {
+        // ignore detached node
+      }
+      spacedStopEl = null;
+      prevStopMarginLeft = "";
+    }
+  };
+
+  const hide = () => {
+    restoreSpacedStop();
+    activeComposerBox = null;
+    if (slotBtn) {
+      slotBtn.remove();
+      slotBtn = null;
+    }
+  };
+
+  const findRunningTarget = (): {
+    stopBtn: MinimalDomElement;
+    micBtn: MinimalDomElement | null;
+    composerBox: MinimalDomElement;
+  } | null => {
+    if (!document) return null;
+    const buttons = document.querySelectorAll('[role="button"], button');
+    const vh = window?.innerHeight ?? 9999;
+    let best: {
+      stopBtn: MinimalDomElement;
+      micBtn: MinimalDomElement | null;
+      composerBox: MinimalDomElement;
+      bottom: number;
+    } | null = null;
+
+    for (const btn of buttons) {
+      if (!isNativeStopAgentLabel(btn.getAttribute("aria-label"))) continue;
+      const rect = btn.getBoundingClientRect();
+      if (rect.width < 20 || rect.height < 20 || rect.bottom <= 0 || rect.top >= vh) continue;
+
+      const composerBox = findComposerBoxFromButton(btn);
+      if (!composerBox) continue;
+
+      // Never show our slot if Paseo's own native Voice Mode button is visible in this composer.
+      const boxButtons = composerBox.querySelectorAll('[role="button"], button');
+      let hasNativeVoice = false;
+      let micBtn: MinimalDomElement | null = null;
+      for (const b of boxButtons) {
+        const kind = classifyNativeButtonLabel(b.getAttribute("aria-label"));
+        const br = b.getBoundingClientRect();
+        if (br.width < 12 || br.height < 12) continue;
+        if (kind === "voice_mode") {
+          hasNativeVoice = true;
+          break;
+        }
+        if (kind === "dictation") {
+          micBtn = b;
+        }
+      }
+      if (hasNativeVoice) continue;
+
+      if (!best || rect.bottom > best.bottom) {
+        best = { stopBtn: btn, micBtn, composerBox, bottom: rect.bottom };
+      }
+    }
+
+    return best
+      ? { stopBtn: best.stopBtn, micBtn: best.micBtn, composerBox: best.composerBox }
+      : null;
+  };
+
+  const applyButtonTheme = () => {
+    if (!slotBtn) return;
+    Object.assign(slotBtn.style, {
+      backgroundColor: colors.surface2,
+      color: colors.foreground,
+      border: `1px solid ${colors.border}`,
+    });
+  };
+
+  const syncNow = () => {
+    if (destroyed || syncing) return;
+    syncing = true;
+    try {
+      if (suppressed || !opts.shouldShow()) {
+        hide();
+        return;
+      }
+
+      const target = findRunningTarget();
+      if (!target) {
+        hide();
+        return;
+      }
+
+      const { stopBtn, micBtn, composerBox } = target;
+      activeComposerBox = composerBox;
+
+      const initialStopRect = stopBtn.getBoundingClientRect();
+      const size = Math.max(28, Math.min(34, Math.round(initialStopRect.height)));
+      const desiredMargin = `${size + 8}px`;
+
+      if (spacedStopEl !== stopBtn) {
+        restoreSpacedStop();
+        spacedStopEl = stopBtn;
+        prevStopMarginLeft = stopBtn.style.marginLeft ?? "";
+      }
+      if (stopBtn.style.marginLeft !== desiredMargin) {
+        stopBtn.style.marginLeft = desiredMargin;
+      }
+
+      // Measure AFTER reserving the slot so coordinates land dead-center between Mic and Stop.
+      const stopRect = stopBtn.getBoundingClientRect();
+      const micRect = micBtn?.getBoundingClientRect();
+      let left: number;
+      if (
+        micRect &&
+        micRect.width > 0 &&
+        Math.abs(micRect.top - stopRect.top) < 20 &&
+        stopRect.left >= micRect.right + size - 2
+      ) {
+        left = Math.round((micRect.right + stopRect.left - size) / 2);
+      } else {
+        left = Math.round(stopRect.left - size - 6);
+      }
+      const top = Math.round(stopRect.top + (stopRect.height - size) / 2);
+
+      if (!slotBtn && document?.body) {
+        slotBtn = document.createElement("button");
+        slotBtn.setAttribute("type", "button");
+        slotBtn.setAttribute("data-paseo-realtime-slot", "true");
+        slotBtn.setAttribute("aria-label", "Start GPT Realtime Voice");
+        slotBtn.setAttribute("class", "paseo-rt-btn");
+        slotBtn.title = "GPT Realtime Voice";
+        slotBtn.innerHTML = SVG_AUDIO_LINES;
+        Object.assign(slotBtn.style, {
+          position: "fixed",
+          zIndex: "30",
+          borderRadius: "9999px",
+          padding: "0",
+          boxSizing: "border-box",
+        });
+        applyButtonTheme();
+        slotBtn.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const box = activeComposerBox;
+          hide();
+          opts.onPress(box);
+        });
+        document.body.appendChild(slotBtn);
+      }
+
+      if (slotBtn) {
+        slotBtn.style.left = `${left}px`;
+        slotBtn.style.top = `${top}px`;
+        slotBtn.style.width = `${size}px`;
+        slotBtn.style.height = `${size}px`;
+      }
+    } finally {
+      syncing = false;
+    }
+  };
+
+  const scheduleSync = () => {
+    if (destroyed || syncTimer !== null) return;
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      syncNow();
+    }, 45);
+  };
+
+  const onLayout = () => scheduleSync();
+  window?.addEventListener("resize", onLayout);
+  window?.addEventListener("scroll", onLayout, { capture: true });
+
+  if (typeof MutationObserver !== "undefined" && document?.body) {
+    observer = new MutationObserver((records) => {
+      if (syncing || destroyed) return;
+      for (const rec of records) {
+        const t = rec.target as Partial<MinimalDomElement> | null;
+        if (
+          t &&
+          typeof t.getAttribute === "function" &&
+          (t.getAttribute("data-paseo-realtime-slot") === "true" ||
+            t.getAttribute("data-paseo-realtime-overlay") === "true")
+        ) {
+          continue;
+        }
+        scheduleSync();
+        break;
+      }
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["aria-label"],
+    });
+  }
+
+  scheduleSync();
+
+  return {
+    setTheme(nextColors: PluginTheme["colors"]) {
+      if (
+        colors.surface2 === nextColors.surface2 &&
+        colors.foreground === nextColors.foreground &&
+        colors.border === nextColors.border
+      ) {
+        return;
+      }
+      colors = nextColors;
+      applyButtonTheme();
+    },
+    setSuppressed(nextSuppressed: boolean) {
+      if (suppressed === nextSuppressed) return;
+      suppressed = nextSuppressed;
+      syncNow();
+    },
+    sync: scheduleSync,
+    destroy() {
+      destroyed = true;
+      if (syncTimer !== null) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      window?.removeEventListener("resize", onLayout);
+      window?.removeEventListener("scroll", onLayout, { capture: true });
+      hide();
+    },
   };
 }
