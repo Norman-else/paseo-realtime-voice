@@ -71,7 +71,11 @@ describe("buildRealtimeSessionConfig", () => {
     assert.equal(payload.model, "gpt-realtime-2.1");
     assert.match(payload.instructions, /Fix auth/);
     assert.match(payload.instructions, /Always answer in concise Chinese\./);
-    assert.deepEqual(payload.audio.input.turn_detection, { type: "semantic_vad" });
+    assert.deepEqual(payload.audio.input.turn_detection, {
+      type: "semantic_vad",
+      eagerness: "low",
+      interrupt_response: true,
+    });
     assert.deepEqual(payload.audio.input.noise_reduction, { type: "near_field" });
     assert.deepEqual(payload.audio.input.transcription, {
       model: "gpt-transcribe",
@@ -81,6 +85,54 @@ describe("buildRealtimeSessionConfig", () => {
     assert.equal(payload.audio.input.format, undefined);
     assert.deepEqual(payload.audio.output, { voice: "marin" });
     assert.equal(payload.tools.length, 1);
+  });
+
+  test("applies office and strict noiseProtection thresholds and interrupt_response flag in server_vad", () => {
+    const officePayload = buildRealtimeSessionConfig({
+      settings: {
+        ...DEFAULT_REALTIME_SETTINGS,
+        vadMode: "server_vad",
+        noiseProtection: "office",
+        allowInterrupt: false,
+      },
+      transport: "webrtc",
+      contextBriefing: "Host: Mac",
+      tools: [],
+    }) as Record<string, any>;
+
+    assert.deepEqual(officePayload.audio.input.turn_detection, {
+      type: "server_vad",
+      threshold: 0.78,
+      prefix_padding_ms: 300,
+      silence_duration_ms: 650,
+      interrupt_response: false,
+    });
+
+    const strictPayload = buildRealtimeSessionConfig({
+      settings: {
+        ...DEFAULT_REALTIME_SETTINGS,
+        vadMode: "server_vad",
+        noiseProtection: "strict",
+        allowInterrupt: true,
+      },
+      transport: "webrtc",
+      contextBriefing: "Host: Mac",
+      tools: [],
+    }) as Record<string, any>;
+
+    assert.equal(strictPayload.audio.input.turn_detection.threshold, 0.86);
+    assert.equal(strictPayload.audio.input.turn_detection.interrupt_response, true);
+
+    // Dictation turn_detection must not emit interrupt_response
+    const dictCfg = buildDictationSessionConfig({
+      settings: {
+        ...DEFAULT_REALTIME_SETTINGS,
+        vadMode: "server_vad",
+        transcriptionModel: "gpt-transcribe",
+      },
+      transport: "webrtc",
+    }) as Record<string, any>;
+    assert.equal(dictCfg.audio.input.turn_detection.interrupt_response, undefined);
   });
 
   test("maps gpt-live-transcribe to gpt-transcribe inside realtime voice sessions to stay compatible with VAD", () => {
@@ -107,6 +159,7 @@ describe("buildRealtimeSessionConfig", () => {
       settings: {
         ...DEFAULT_REALTIME_SETTINGS,
         vadMode: "server_vad",
+        allowInterrupt: true,
         voice: "alloy",
       },
       transport: "websocket",

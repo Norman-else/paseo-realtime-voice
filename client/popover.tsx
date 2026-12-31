@@ -11,7 +11,7 @@ import {
   realtimeSettings,
   type RealtimeSettingsValues,
 } from "../shared/settings";
-import type { VoiceController, VoiceStoreSnapshot } from "./voice-store";
+import { formatToolActivityLabel, type VoiceController, type VoiceStoreSnapshot } from "./voice-store";
 
 export function useVoiceSnapshot(controller: VoiceController): VoiceStoreSnapshot {
   return useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
@@ -188,7 +188,7 @@ export function createVoicePopover(
         : snap.muted
           ? "Muted"
           : snap.activeTool
-            ? `Tool: ${snap.activeTool}`
+            ? formatToolActivityLabel(snap.activeTool) || "Live"
             : snap.speakingState === "speaking"
               ? "Speaking"
               : snap.speakingState === "listening"

@@ -168,6 +168,7 @@ function buildSystemInstructions(
       "Default to behavior='queue' when sending prompts to a busy agent unless the user explicitly asks to interrupt or steer immediately.",
       "Never claim you approved a permission request — report pending permissions clearly and tell the user to approve or deny them in the Paseo UI.",
       "When the user asks to exit voice mode, close the voice interface, hang up, or stop listening (e.g. '退出语音模式', '关闭语音', '挂断', 'stop voice mode'), immediately call end_voice_session and reply with at most 1-2 short words (or silence) so the voice UI closes right away.",
+      "Ignore faint, fragmented, or off-topic background speech from people nearby that is clearly not addressed to you or related to Paseo/software work — never repeat your previous response due to bystander chatter.",
     ].join(" "),
   ];
 
@@ -182,18 +183,29 @@ function buildSystemInstructions(
   return sections.join("\n\n");
 }
 
-function buildTurnDetection(settings: RealtimeSettingsValues): Record<string, unknown> {
+function buildTurnDetection(
+  settings: RealtimeSettingsValues,
+  forDictation = false,
+): Record<string, unknown> {
   if (settings.vadMode === "server_vad") {
+    const threshold =
+      settings.noiseProtection === "strict"
+        ? 0.86
+        : settings.noiseProtection === "office"
+          ? 0.78
+          : 0.55;
     return {
       type: "server_vad",
-      threshold: 0.5,
+      threshold,
       prefix_padding_ms: 300,
-      silence_duration_ms: 500,
-      interrupt_response: true,
+      silence_duration_ms: settings.noiseProtection === "standard" ? 500 : 650,
+      ...(forDictation ? {} : { interrupt_response: settings.allowInterrupt }),
     };
   }
   return {
     type: "semantic_vad",
+    eagerness: settings.noiseProtection === "standard" ? "auto" : "low",
+    ...(forDictation ? {} : { interrupt_response: settings.allowInterrupt }),
   };
 }
 
@@ -290,7 +302,7 @@ export function buildDictationSessionConfig(input: {
   const audioInput: Record<string, unknown> = {
     noise_reduction: buildNoiseReduction(settings.noiseReduction),
     transcription: buildTranscriptionConfig(settings.transcriptionModel, settings),
-    turn_detection: disableVad ? null : buildTurnDetection(settings),
+    turn_detection: disableVad ? null : buildTurnDetection(settings, true),
   };
 
   if (transport === "websocket") {

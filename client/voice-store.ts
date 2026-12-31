@@ -25,6 +25,26 @@ import { AudioCoordinator } from "./audio-coordinator";
 export type VoiceCallStatus = "idle" | "connecting" | "connected" | "error";
 export type DictationStatus = "idle" | "connecting" | "listening" | "committing" | "error";
 
+const TOOL_ACTIVITY_LABELS: Record<string, string> = {
+  send_agent_prompt: "正在发送指令给智能体...",
+  get_focused_agent_context: "正在读取智能体上下文...",
+  inspect_agent: "正在查看智能体状态...",
+  list_workspaces: "正在查看工作区...",
+  list_agents: "正在查看智能体列表...",
+  create_agent: "正在创建新智能体...",
+  set_focus_agent: "正在切换目标智能体...",
+  list_pending_permissions: "正在检查待审批权限...",
+  end_voice_session: "",
+};
+
+export function formatToolActivityLabel(toolName: string | null | undefined): string {
+  if (!toolName) return "";
+  if (Object.prototype.hasOwnProperty.call(TOOL_ACTIVITY_LABELS, toolName)) {
+    return TOOL_ACTIVITY_LABELS[toolName];
+  }
+  return "正在处理...";
+}
+
 export interface TranscriptEntry {
   itemId: string;
   role: "user" | "assistant" | "tool" | "system";
@@ -77,6 +97,7 @@ export interface WsAudioBridgeHandle {
 export interface VoiceRuntimeDriver {
   isSupported(): boolean;
   startWebRtcVoice(opts: {
+    noiseProtection?: RealtimeSettingsValues["noiseProtection"];
     exchangeSdp: (sdpOffer: string) => Promise<{
       sdpAnswer: string;
       callId: string | null;
@@ -98,6 +119,7 @@ export interface VoiceRuntimeDriver {
     onClosed: (reason?: string) => void;
   }): Promise<ActiveVoiceDriverHandle>;
   startWebRtcDictation(opts: {
+    noiseProtection?: RealtimeSettingsValues["noiseProtection"];
     exchangeSdp: (sdpOffer: string) => Promise<{ sdpAnswer: string; callId: string | null }>;
     onReady: () => void;
     onDelta: (itemId: string, delta: string) => void;
@@ -108,6 +130,7 @@ export interface VoiceRuntimeDriver {
   }): Promise<ActiveDictationDriverHandle>;
   startWsAudioBridge(opts: {
     mode: "voice" | "dictation";
+    noiseProtection?: RealtimeSettingsValues["noiseProtection"];
     shouldSuppressUplink: () => boolean;
     onAudioChunkBase64: (audioBase64: string) => void;
     onVolume?: (volume: number, bands?: readonly number[]) => void;
@@ -509,6 +532,7 @@ export class VoiceController {
     try {
       if (transport === "webrtc") {
         const handle = await this.deps.driver.startWebRtcVoice({
+          noiseProtection: this.settings.noiseProtection,
           exchangeSdp: async (sdpOffer) =>
             this.deps.rpc(webrtcConnectRpc, {
               sdpOffer,
@@ -517,12 +541,15 @@ export class VoiceController {
             }),
           executeTool: async ({ callId, name, argumentsJson }) => {
             if (isStale()) return JSON.stringify({ ok: false, error: "Call closed" });
-            this.pushTranscript({
-              role: "tool",
-              itemId: `tool_${callId}`,
-              text: `Calling ${name}...`,
-              done: false,
-            });
+            const label = formatToolActivityLabel(name);
+            if (label) {
+              this.pushTranscript({
+                role: "tool",
+                itemId: `tool_${callId}`,
+                text: label,
+                done: false,
+              });
+            }
             const result = await this.deps.rpc(executeToolRpc, {
               callId,
               name,
@@ -547,12 +574,14 @@ export class VoiceController {
             if (result.endVoiceSession) {
               this.scheduleVoiceEnd();
             }
-            this.pushTranscript({
-              role: "tool",
-              itemId: `tool_${callId}`,
-              text: `${name} done`,
-              done: true,
-            });
+            if (label) {
+              this.pushTranscript({
+                role: "tool",
+                itemId: `tool_${callId}`,
+                text: label.replace(/\.{3}$/, " ✓"),
+                done: true,
+              });
+            }
             return result.outputJson;
           },
           onReady: (title) => {
@@ -608,6 +637,7 @@ export class VoiceController {
 
         const bridge = await this.deps.driver.startWsAudioBridge({
           mode: "voice",
+          noiseProtection: this.settings.noiseProtection,
           shouldSuppressUplink: () =>
             this.snapshot.muted ||
             (this.settings.wsHalfDuplexGuard && this.snapshot.speakingState === "speaking"),
@@ -1037,6 +1067,7 @@ export class VoiceController {
     try {
       if (this.settings.transport === "webrtc") {
         const handle = await this.deps.driver.startWebRtcDictation({
+          noiseProtection: this.settings.noiseProtection,
           exchangeSdp: async (sdpOffer) =>
             this.deps.rpc(webrtcDictationConnectRpc, { sdpOffer }),
           onReady: () => {
@@ -1078,6 +1109,7 @@ export class VoiceController {
 
         const bridge = await this.deps.driver.startWsAudioBridge({
           mode: "dictation",
+          noiseProtection: this.settings.noiseProtection,
           shouldSuppressUplink: () => false,
           onAudioChunkBase64: (audioBase64) => {
             if (isStale() || this.activeWsSessionId !== sessionId) return;

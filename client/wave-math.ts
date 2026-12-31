@@ -123,3 +123,67 @@ export function stepWaveEnvelope(prev: number, target: number, dtSec: number): n
   const next = safePrev + (safeTarget - safePrev) * alpha;
   return next < 0.004 && safeTarget === 0 ? 0 : clamp01(next);
 }
+
+export type NoiseGateMode = "office" | "strict" | "standard";
+
+/**
+ * Hysteresis RMS noise gate for suppressing distant office voices before WebRTC/WS upload.
+ * Keeps the gate open during short inter-syllable gaps (`holdMs`) so close-range speech stays intact.
+ */
+export class NoiseGateProcessor {
+  private readonly openThreshold: number;
+  private readonly closeThreshold: number;
+  private readonly holdMs: number;
+  private open = false;
+  private lastAboveAt = -Infinity;
+
+  constructor(private readonly mode: NoiseGateMode) {
+    if (mode === "strict") {
+      this.openThreshold = 0.038;
+      this.closeThreshold = 0.022;
+      this.holdMs = 320;
+    } else if (mode === "office") {
+      this.openThreshold = 0.022;
+      this.closeThreshold = 0.012;
+      this.holdMs = 380;
+    } else {
+      this.openThreshold = 0;
+      this.closeThreshold = 0;
+      this.holdMs = 0;
+    }
+  }
+
+  /**
+   * Returns target gate gain (`1` = pass speech, `0` = mute background noise).
+   */
+  step(rms: number, nowMs: number): number {
+    if (this.mode === "standard") return 1;
+    const safeRms = Number.isFinite(rms) && rms > 0 ? rms : 0;
+
+    if (!this.open) {
+      if (safeRms >= this.openThreshold) {
+        this.open = true;
+        this.lastAboveAt = nowMs;
+        return 1;
+      }
+      return 0;
+    }
+
+    if (safeRms >= this.closeThreshold) {
+      this.lastAboveAt = nowMs;
+      return 1;
+    }
+
+    if (nowMs - this.lastAboveAt <= this.holdMs) {
+      return 1;
+    }
+
+    this.open = false;
+    return 0;
+  }
+
+  reset() {
+    this.open = false;
+    this.lastAboveAt = -Infinity;
+  }
+}

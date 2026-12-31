@@ -381,12 +381,33 @@ export function createSettingsScreen(controller: VoiceController) {
         <SettingsSection title="Voice Behavior">
           <SettingsCard>
             <SettingsSelect
+              label="Office anti-interference & noise gate"
+              hint="Office & Strict modes disable browser auto-gain (so silence stops amplifying distant coworkers), run a local near-field voice gate, and raise VAD threshold."
+              value={activeValues.noiseProtection}
+              disabled={!ready || settings.saving}
+              options={[
+                { label: "Office hands-free (recommended — near-field gate + 0.78 VAD)", value: "office" },
+                { label: "Strict noisy office (strongest gate + 0.86 VAD)", value: "strict" },
+                { label: "Standard quiet room (auto-gain on + 0.55 VAD)", value: "standard" },
+              ]}
+              onValueChange={(value) => void saveImmediate({ noiseProtection: value })}
+            />
+
+            <SettingsSwitch
+              label="Allow interrupting AI mid-speech (barge-in)"
+              hint="ON (default): you can interrupt the AI anytime while it speaks. Turn OFF in very noisy spaces if nearby voices still cut off AI responses."
+              value={activeValues.allowInterrupt}
+              disabled={!ready || settings.saving}
+              onValueChange={(value) => void saveImmediate({ allowInterrupt: value })}
+            />
+
+            <SettingsSelect
               label="Turn detection (VAD)"
               value={activeValues.vadMode}
               disabled={!ready || settings.saving}
               options={[
-                { label: "Semantic VAD (natural pauses)", value: "semantic_vad" },
-                { label: "Server VAD (threshold + silence)", value: "server_vad" },
+                { label: "Server VAD (recommended for office — loudness threshold)", value: "server_vad" },
+                { label: "Semantic VAD (natural pauses, more sensitive to distant speech)", value: "semantic_vad" },
               ]}
               onValueChange={(value) => void saveImmediate({ vadMode: value })}
             />

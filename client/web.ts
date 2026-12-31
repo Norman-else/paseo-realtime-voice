@@ -3,18 +3,21 @@ import { Platform } from "react-native";
 import { classifyNativeButtonLabel, isNativeStopAgentLabel } from "../shared/native-labels";
 import { decodePcm16Base64, downsampleFloat32ToInt16, encodePcm16Base64 } from "./pcm";
 import {
+  NoiseGateProcessor,
   WAVE_BAND_COUNT,
   extractVoiceBandsFromFft,
   extractVoiceBandsFromPcm,
   shapeVoiceAmplitude,
   stepWaveEnvelope,
+  type NoiseGateMode,
 } from "./wave-math";
-import type {
-  ActiveDictationDriverHandle,
-  ActiveVoiceDriverHandle,
-  VoiceRuntimeDriver,
-  VoiceStoreSnapshot,
-  WsAudioBridgeHandle,
+import {
+  formatToolActivityLabel,
+  type ActiveDictationDriverHandle,
+  type ActiveVoiceDriverHandle,
+  type VoiceRuntimeDriver,
+  type VoiceStoreSnapshot,
+  type WsAudioBridgeHandle,
 } from "./voice-store";
 
 // This plugin typechecks without the DOM library. Declare only the minimal browser surface used here.
@@ -412,6 +415,85 @@ async function createLoopbackAecSink(
   }
 }
 
+function createGatedMicStream(
+  rawStream: MinimalMediaStream,
+  mode: NoiseGateMode,
+): { stream: MinimalMediaStream; close: () => void } {
+  if (mode === "standard" || typeof AudioContext === "undefined") {
+    return { stream: rawStream, close: () => {} };
+  }
+  let ctx: any = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let outStream: MinimalMediaStream | null = null;
+  try {
+    ctx = new AudioContext();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    if (typeof ctx.createMediaStreamDestination !== "function") {
+      void ctx.close?.().catch(() => {});
+      return { stream: rawStream, close: () => {} };
+    }
+    const source = ctx.createMediaStreamSource(rawStream);
+    const highPass = ctx.createBiquadFilter();
+    highPass.type = "highpass";
+    highPass.frequency.value = 115;
+    highPass.Q.value = 0.7;
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.25;
+
+    const gateGain = ctx.createGain();
+    gateGain.gain.value = 0;
+
+    const dest = ctx.createMediaStreamDestination();
+    source.connect(highPass);
+    highPass.connect(analyser);
+    highPass.connect(gateGain);
+    gateGain.connect(dest);
+
+    const gate = new NoiseGateProcessor(mode);
+    const buf = new Uint8Array(analyser.fftSize);
+    timer = setInterval(() => {
+      try {
+        analyser.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        for (let i = 0; i < buf.length; i += 1) {
+          const norm = (buf[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / buf.length);
+        const targetGain = gate.step(rms, Date.now());
+        const tau = targetGain > 0 ? 0.012 : 0.045;
+        gateGain.gain.setTargetAtTime(targetGain, ctx.currentTime, tau);
+      } catch {
+        // ignore transient audio frame error
+      }
+    }, 16);
+
+    outStream = dest.stream as MinimalMediaStream;
+    return {
+      stream: outStream,
+      close: () => {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+        stopMediaStream(outStream);
+        outStream = null;
+        if (ctx) {
+          const c = ctx;
+          ctx = null;
+          void c.close?.().catch(() => {});
+        }
+      },
+    };
+  } catch {
+    if (timer !== null) clearInterval(timer);
+    if (ctx) void ctx.close?.().catch(() => {});
+    return { stream: rawStream, close: () => {} };
+  }
+}
+
 export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
   return {
     isSupported: isWebAudioSupported,
@@ -421,16 +503,18 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         throw new Error("WebRTC audio is only available on Paseo Desktop or Web.");
       }
 
+      const noiseMode: NoiseGateMode = opts.noiseProtection ?? "office";
       const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: noiseMode === "standard",
         },
       });
 
+      const gatedMic = createGatedMicStream(micStream, noiseMode);
       const meter = createStreamVolumeMonitor(opts.onVolume);
-      meter.addStream(micStream);
+      meter.addStream(gatedMic.stream);
 
       const pc = new RTCPeerConnection();
       let remoteAudioEl: MinimalAudioElement | null = null;
@@ -465,11 +549,12 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         } catch {
           // ignore
         }
+        gatedMic.close();
         stopMediaStream(micStream);
       };
 
-      for (const track of micStream.getAudioTracks()) {
-        pc.addTrack(track, micStream);
+      for (const track of gatedMic.stream.getAudioTracks()) {
+        pc.addTrack(track, gatedMic.stream);
       }
 
       pc.ontrack = (ev) => {
@@ -661,7 +746,10 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           for (const track of micStream.getAudioTracks()) {
             track.enabled = !muted;
           }
-          if (muted) opts.onVolume?.(0);
+          for (const track of gatedMic.stream.getAudioTracks()) {
+            track.enabled = !muted;
+          }
+          if (muted) opts.onVolume?.(0, new Array<number>(WAVE_BAND_COUNT).fill(0));
         },
         interrupt() {
           audioOutputActive = false;
@@ -698,16 +786,18 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         throw new Error("WebRTC dictation is only available on Paseo Desktop or Web.");
       }
 
+      const noiseMode: NoiseGateMode = opts.noiseProtection ?? "office";
       const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: noiseMode === "standard",
         },
       });
 
+      const gatedMic = createGatedMicStream(micStream, noiseMode);
       const meter = createStreamVolumeMonitor(opts.onVolume);
-      meter.addStream(micStream);
+      meter.addStream(gatedMic.stream);
 
       const pc = new RTCPeerConnection();
       let closed = false;
@@ -726,11 +816,12 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         } catch {
           // ignore
         }
+        gatedMic.close();
         stopMediaStream(micStream);
       };
 
-      for (const track of micStream.getAudioTracks()) {
-        pc.addTrack(track, micStream);
+      for (const track of gatedMic.stream.getAudioTracks()) {
+        pc.addTrack(track, gatedMic.stream);
       }
 
       const dc = pc.createDataChannel("oai-events");
@@ -830,11 +921,12 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         throw new Error("Web Audio is only available on Paseo Desktop or Web.");
       }
 
+      const noiseMode: NoiseGateMode = opts.noiseProtection ?? "office";
       const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: noiseMode === "standard",
         },
       });
 
@@ -847,6 +939,8 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
 
+      const wsGate = new NoiseGateProcessor(noiseMode);
+      const zeroBands = new Array<number>(WAVE_BAND_COUNT).fill(0);
       let muted = false;
       let closed = false;
       let captureNode: any = null;
@@ -857,12 +951,24 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
       const handleFloatChunk = (chunk: Float32Array) => {
         if (closed) return;
         if (muted || opts.shouldSuppressUplink()) {
-          if (muted) opts.onVolume?.(0, new Array<number>(WAVE_BAND_COUNT).fill(0));
+          if (muted) opts.onVolume?.(0, zeroBands);
           return;
         }
-        const { volume, bands } = extractVoiceBandsFromPcm(chunk);
-        opts.onVolume?.(volume, bands);
-        const pcm = downsampleFloat32ToInt16(chunk, ctx.sampleRate, 24000);
+        let sumSq = 0;
+        for (let i = 0; i < chunk.length; i += 1) {
+          sumSq += chunk[i] * chunk[i];
+        }
+        const rms = chunk.length > 0 ? Math.sqrt(sumSq / chunk.length) : 0;
+        const gateGain = wsGate.step(rms, Date.now());
+        let effectiveChunk = chunk;
+        if (gateGain === 0) {
+          effectiveChunk = new Float32Array(chunk.length);
+          opts.onVolume?.(0, zeroBands);
+        } else {
+          const { volume, bands } = extractVoiceBandsFromPcm(chunk);
+          opts.onVolume?.(volume, bands);
+        }
+        const pcm = downsampleFloat32ToInt16(effectiveChunk, ctx.sampleRate, 24000);
         for (let i = 0; i < pcm.length; i += 1) {
           pendingSamples.push(pcm[i]);
         }
@@ -2137,14 +2243,23 @@ export function createNativeComposerOverlay(actions: {
       }
 
       if (voiceCaptionEl) {
-        const latest = snap.transcript[snap.transcript.length - 1];
-        const itemId = latest ? `${latest.role}:${latest.itemId}` : null;
+        let latest: VoiceStoreSnapshot["transcript"][number] | undefined;
+        for (let i = snap.transcript.length - 1; i >= 0; i -= 1) {
+          if (snap.transcript[i].role !== "tool") {
+            latest = snap.transcript[i];
+            break;
+          }
+        }
+        const toolLabel = formatToolActivityLabel(snap.activeTool);
+        const itemId = toolLabel
+          ? `tool:${snap.activeTool}`
+          : latest
+            ? `${latest.role}:${latest.itemId}`
+            : null;
         const lineText =
           snap.callStatus === "connecting"
             ? ""
-            : snap.activeTool
-              ? `Running ${snap.activeTool}...`
-              : latest?.text ?? "";
+            : toolLabel || latest?.text || "";
         if (lineText) {
           const isNewItem = itemId !== lastCaptionItemId;
           lastCaptionItemId = itemId;

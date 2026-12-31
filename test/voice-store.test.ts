@@ -2,7 +2,12 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_REALTIME_SETTINGS } from "../shared/settings";
 import { AudioCoordinator } from "../client/audio-coordinator";
-import { VoiceController, type VoiceRuntimeDriver, type ActiveVoiceDriverHandle } from "../client/voice-store";
+import {
+  VoiceController,
+  formatToolActivityLabel,
+  type VoiceRuntimeDriver,
+  type ActiveVoiceDriverHandle,
+} from "../client/voice-store";
 
 function createFakeDriver() {
   const sentAnnouncements: string[] = [];
@@ -510,5 +515,13 @@ describe("VoiceController", () => {
     assert.equal(controller.getSnapshot().disconnectNotice, null);
     assert.equal(fake.getClosedCount(), 1);
     await controller.dispose();
+  });
+
+  test("formatToolActivityLabel returns human-readable labels instead of raw snake_case tool names", () => {
+    const sendLabel = formatToolActivityLabel("send_agent_prompt");
+    assert.ok(sendLabel.length > 0 && !sendLabel.includes("send_agent_prompt"));
+    const inspectLabel = formatToolActivityLabel("get_focused_agent_context");
+    assert.ok(inspectLabel.length > 0 && !inspectLabel.includes("get_focused_agent_context"));
+    assert.equal(formatToolActivityLabel("end_voice_session"), "");
   });
 });

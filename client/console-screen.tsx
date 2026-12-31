@@ -10,7 +10,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { realtimeSettings } from "../shared/settings";
 import { useVoiceSnapshot } from "./popover";
-import type { VoiceController } from "./voice-store";
+import { formatToolActivityLabel, type VoiceController } from "./voice-store";
 
 function AgentFocusChip({
   agentRef,
@@ -124,7 +124,9 @@ export function createVoiceConsoleScreen(
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
                 Status: {snap.callStatus} ({snap.speakingState}) · Transport:{" "}
                 {snap.transport === "webrtc" ? "WebRTC Direct" : "WebSocket Relay"}
-                {snap.activeTool ? ` · Tool: ${snap.activeTool}` : ""}
+                {snap.activeTool && formatToolActivityLabel(snap.activeTool)
+                  ? ` · ${formatToolActivityLabel(snap.activeTool)}`
+                  : ""}
               </Text>
             </View>
 

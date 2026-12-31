@@ -19,7 +19,7 @@ import { getSharedAudioCoordinator } from "./client/audio-coordinator";
 import { createVoiceConsoleScreen } from "./client/console-screen";
 import { createVoicePopover, useVoiceSnapshot } from "./client/popover";
 import { createSettingsScreen } from "./client/settings-screen";
-import { VoiceController } from "./client/voice-store";
+import { VoiceController, formatToolActivityLabel } from "./client/voice-store";
 import {
   createNativeComposerOverlay,
   createRunningVoiceSlotButton,
@@ -201,8 +201,8 @@ export default function contribute(client: PluginClientContext) {
         ? "Connecting..."
         : snap.muted
           ? "Live · Muted"
-          : snap.activeTool
-            ? `Live · ${snap.activeTool}`
+          : snap.activeTool && formatToolActivityLabel(snap.activeTool)
+            ? `Live · ${formatToolActivityLabel(snap.activeTool)}`
             : snap.speakingState === "speaking"
               ? "Live · Speaking"
               : snap.speakingState === "listening"

@@ -1,6 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  NoiseGateProcessor,
   WAVE_BAND_COUNT,
   extractVoiceBandsFromFft,
   extractVoiceBandsFromPcm,
@@ -62,5 +63,26 @@ describe("wave-math audio-reactive helpers", () => {
     assert.ok(attacked > 1 - decayed, `attack delta (${attacked}) should exceed decay delta (${1 - decayed})`);
     assert.ok(attacked > 0 && attacked <= 1);
     assert.ok(decayed >= 0 && decayed < 1);
+  });
+
+  test("NoiseGateProcessor blocks distant chatter, opens on close voice, holds across brief pauses, and closes cleanly", () => {
+    const gate = new NoiseGateProcessor("office");
+    // Background office chatter below open threshold stays gated closed (0)
+    assert.equal(gate.step(0.01, 0), 0);
+    assert.equal(gate.step(0.015, 50), 0);
+
+    // Close-range speech crosses open threshold -> opens immediately (1)
+    assert.equal(gate.step(0.05, 100), 1);
+
+    // Brief syllable pause (< 380ms hold) stays open so speech isn't chopped
+    assert.equal(gate.step(0.004, 250), 1);
+
+    // After hold expires with silence -> closes back to 0
+    assert.equal(gate.step(0.004, 520), 0);
+
+    // Strict mode requires higher loudness than office mode to open
+    const strictGate = new NoiseGateProcessor("strict");
+    assert.equal(strictGate.step(0.028, 0), 0);
+    assert.equal(strictGate.step(0.05, 50), 1);
   });
 });
