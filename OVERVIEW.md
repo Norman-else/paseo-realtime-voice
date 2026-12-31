@@ -1,29 +1,9 @@
-<!--
-OVERVIEW.md is required to list your plugin in the registry. Keep it beside
-paseo-plugin.json in your repository at the pinned commit and in your npm package.
-Replace this comment with useful facts before publishing.
+Realtime Voice brings OpenAI's full-duplex gpt-realtime speech-to-speech API and streaming Realtime dictation directly into Paseo Desktop and Web.
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
-its install command. README assumes a GitHub audience and includes technical
-details, installation instructions, and badges. Long, AI-generated READMEs leave
-people reading past that material to understand what the plugin does.
+When you start a voice call from an agent tab, the plugin seeds gpt-realtime with that agent's status and recent turns while exposing host-wide Paseo orchestration tools. You can ask what changed, inspect other workspaces or agents, switch focus, send follow-up prompts, spin up new agents, and hear proactive spoken announcements when tracked agents finish or wait for permission approval. Calls stay alive as you switch tabs or close popovers.
 
-Write these parts in order, including only what helps someone decide to install:
+Two transport modes are available per host: WebRTC Direct (default) keeps microphone and audio streaming directly between Paseo Desktop and OpenAI while the daemon performs the server-side SDP exchange so API keys stay on the host; WebSocket Relay streams 24 kHz PCM16 audio through the Paseo daemon so remote hosts can handle OpenAI egress when the local machine lacks direct WebRTC connectivity.
 
-1. Describe what your plugin is and does in plain terms first.
-2. Explain how it works only when it is not obvious.
-3. Explain setup when needed: settings, accounts, tokens, providers, tools, or
-   other plugins. Include applicable daemon version and operating system
-   requirements. Setup guidance is allowed; installation instructions are not.
-4. Explain capabilities and settings worth understanding, what each option does,
-   what the plugin reads or sends and where, permissions, and known limits.
+To configure the plugin, open Settings -> Plugins -> Realtime Voice on each host and save an OpenAI API key (or set OPENAI_API_KEY in the daemon environment). You can customize the Realtime GA base URL, Realtime model, transcription model, voice, VAD mode, language hint, idle auto-disconnect timeout, and custom instructions. Two independent switches let you choose whether clicking Paseo's bottom-right Voice Mode and Dictation buttons on Desktop or Web triggers this plugin or Paseo's built-in voice controls without ever affecting Stop Agent or Send buttons.
 
-Length follows complexity; a theme needs one paragraph. Choose headings only
-when they help. Use sentence case and plain factual language, with no em dashes.
-Omit installation commands, badges, changelog, contributing or license sections,
-marketing, and unsupported claims. Avoid implementation filler such as empty
-cleanup functions, theme-token field lists, or lists of absent features.
-
-To translate the overview, add a whole copy beside this file named for the
-language, such as OVERVIEW.zh-CN.md. Readers in that language see it instead.
--->
+The plugin reads workspace, agent, provider, and recent timeline data for the calling account with workspace.write permissions for voice sessions and tool execution, daemon.read for masked key status, and daemon.manage to save or clear the host API key. Audio and selected context summaries are sent to the configured OpenAI Realtime GA endpoint. Microphone capture requires Paseo Desktop or Web; native mobile clients display a read-only notice while still allowing settings edits.
