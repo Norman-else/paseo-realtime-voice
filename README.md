@@ -36,9 +36,9 @@ paseo plugin logs paseo-realtime-voice
 
 Make sure `pluginsEnabled: true` is set on the VPS daemon (**Settings → US VPS Claude → Plugins → Enable plugins**), then either:
 
-1. **Via Git repo**: push this folder to a Git repository and run on the VPS:
+1. **Via GitHub (recommended)**:
    ```bash
-   paseo plugin install github:<your-user>/paseo-realtime-voice
+   paseo plugin install git:Norman-else/paseo-realtime-voice --ref master
    ```
 2. **Via `rsync` / `scp`**: copy this directory to the VPS (excluding `node_modules`), run `npm install`, then:
    ```bash

@@ -3,6 +3,7 @@
   "name": "Realtime Voice",
   "description": "OpenAI gpt-realtime full-duplex voice conversations and streaming dictation for Paseo Desktop & Web, with WebRTC + WebSocket relay and toggleable native composer button takeover.",
   "media": [],
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]],
   "requirements": {
     "paseo": ">=0.23.2"
   }
