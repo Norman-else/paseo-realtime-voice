@@ -1,21 +1,25 @@
 {
   "name": "paseo-realtime-voice",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "OpenAI gpt-realtime voice conversations and streaming dictation plugin for Paseo Desktop & Web",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
-    "OVERVIEW.*.md",
-    "index.client.ts",
+    "README.md",
     "index.client.tsx",
     "index.server.ts",
-    "index.server.tsx",
     "client/",
     "server/",
     "shared/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "https-proxy-agent": "^9.1.2",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.23.2",
@@ -28,9 +32,5 @@
     "tsx": "^4.23.18",
     "typescript": "^5.9.3",
     "zod": "^4.4.3"
-  },
-  "dependencies": {
-    "https-proxy-agent": "^9.1.2",
-    "ws": "^8.23.4"
   }
 }
