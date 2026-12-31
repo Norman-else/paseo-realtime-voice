@@ -53,6 +53,7 @@ export interface ActiveVoiceDriverHandle {
   setMuted(muted: boolean): void;
   interrupt(): void;
   sendText(text: string): void;
+  sendContextNote(text: string): void;
   close(): Promise<void>;
 }
 
@@ -150,6 +151,9 @@ export class VoiceController {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingAnnouncements: VoiceAgentEvent[] = [];
   private disposed = false;
+  private callAttemptId = 0;
+  private dictationAttemptId = 0;
+  private resolveDictationCommit: (() => void) | null = null;
 
   constructor(
     private readonly deps: {
@@ -222,10 +226,15 @@ export class VoiceController {
   syncSettings(next: RealtimeSettingsValues) {
     this.settings = next;
     if (this.snapshot.callStatus === "idle") {
-      this.update({
-        transport: next.transport,
-        focusMode: next.defaultFocusMode,
-      });
+      if (
+        this.snapshot.transport !== next.transport ||
+        this.snapshot.focusMode !== next.defaultFocusMode
+      ) {
+        this.update({
+          transport: next.transport,
+          focusMode: next.defaultFocusMode,
+        });
+      }
     } else {
       this.resetIdleTimer();
     }
@@ -366,29 +375,12 @@ export class VoiceController {
       return;
     }
 
-    if (this.snapshot.dictationStatus !== "idle") {
-      await this.stopDictation();
-    }
-
-    const releaseOwner = await this.deps.coordinator.claim(this.deps.hostId, {
-      stop: async () => {
-        await this.stopCall("Switched voice session to another host.");
-        await this.stopDictation();
-      },
-      toggleMute: () => this.toggleMute(),
-      toggleCall: async () => {
-        await this.stopCall();
-      },
-    });
-    this.releaseAudioOwner = releaseOwner;
-
+    const attempt = ++this.callAttemptId;
     const focusMode = opts.focusMode ?? this.settings.defaultFocusMode;
     const focusedAgentId = opts.focusedAgentId ?? null;
-    this.trackedAgentIds.clear();
-    if (focusedAgentId) this.trackedAgentIds.add(focusedAgentId);
-    this.pendingAnnouncements = [];
-
     const transport = this.settings.transport;
+
+    // Flip to "connecting" synchronously before any await so rapid clicks cannot re-enter.
     this.update({
       callStatus: "connecting",
       transport,
@@ -402,6 +394,33 @@ export class VoiceController {
       lastNotice: null,
     });
 
+    const isStale = () => this.disposed || this.callAttemptId !== attempt;
+
+    if (this.snapshot.dictationStatus !== "idle") {
+      await this.stopDictation();
+      if (isStale()) return;
+    }
+
+    const releaseOwner = await this.deps.coordinator.claim(this.deps.hostId, {
+      stop: async () => {
+        await this.stopCall("Switched voice session to another host.");
+        await this.stopDictation();
+      },
+      toggleMute: () => this.toggleMute(),
+      toggleCall: async () => {
+        await this.stopCall();
+      },
+    });
+    if (isStale()) {
+      releaseOwner();
+      return;
+    }
+    this.releaseAudioOwner = releaseOwner;
+
+    this.trackedAgentIds.clear();
+    if (focusedAgentId) this.trackedAgentIds.add(focusedAgentId);
+    this.pendingAnnouncements = [];
+
     try {
       if (transport === "webrtc") {
         const handle = await this.deps.driver.startWebRtcVoice({
@@ -412,6 +431,7 @@ export class VoiceController {
               workspaceId: opts.workspaceId,
             }),
           executeTool: async ({ callId, name, argumentsJson }) => {
+            if (isStale()) return JSON.stringify({ ok: false, error: "Call closed" });
             this.pushTranscript({
               role: "tool",
               itemId: `tool_${callId}`,
@@ -424,6 +444,7 @@ export class VoiceController {
               argumentsJson,
               focusedAgentId: this.snapshot.focusedAgentId ?? undefined,
             });
+            if (isStale()) return result.outputJson;
             let watcherChanged = false;
             if (result.trackedAgentId && !this.trackedAgentIds.has(result.trackedAgentId)) {
               this.trackedAgentIds.add(result.trackedAgentId);
@@ -447,6 +468,7 @@ export class VoiceController {
             return result.outputJson;
           },
           onReady: (title) => {
+            if (isStale()) return;
             this.update({
               callStatus: "connected",
               focusedAgentTitle: title ?? this.snapshot.focusedAgentTitle,
@@ -455,24 +477,35 @@ export class VoiceController {
             this.restartWebRtcWatcher();
           },
           onSpeakingState: (speakingState) => {
+            if (isStale()) return;
             this.update({ speakingState });
             this.resetIdleTimer();
             if (speakingState === "idle") {
               this.flushPendingAnnouncements();
             }
           },
-          onTranscript: (ev) => this.pushTranscript(ev),
+          onTranscript: (ev) => {
+            if (isStale()) return;
+            this.pushTranscript(ev);
+          },
           onToolActivity: (toolName) => {
+            if (isStale()) return;
             this.update({ activeTool: toolName });
             this.resetIdleTimer();
           },
           onError: (message) => {
+            if (isStale()) return;
             this.update({ error: message });
           },
           onClosed: (reason) => {
+            if (isStale()) return;
             void this.stopCall(reason);
           },
         });
+        if (isStale()) {
+          await handle.close().catch(() => {});
+          return;
+        }
         this.activeCallDriver = handle;
       } else {
         const sessionId = randomSessionId("ws_voice");
@@ -484,13 +517,18 @@ export class VoiceController {
             this.snapshot.muted ||
             (this.settings.wsHalfDuplexGuard && this.snapshot.speakingState === "speaking"),
           onAudioChunkBase64: (audioBase64) => {
-            if (this.activeWsSessionId !== sessionId) return;
+            if (isStale() || this.activeWsSessionId !== sessionId) return;
             void this.deps.rpc(wsSendAudioRpc, { sessionId, audioBase64 }).catch(() => {});
           },
           onError: (message) => {
+            if (isStale()) return;
             this.update({ error: message });
           },
         });
+        if (isStale()) {
+          await bridge.close().catch(() => {});
+          return;
+        }
         this.activeWsBridge = bridge;
 
         const sub = this.deps.subscribe(
@@ -502,6 +540,7 @@ export class VoiceController {
             focusMode,
           },
           (event) => {
+            if (isStale()) return;
             switch (event.type) {
               case "ready":
                 this.update({
@@ -569,14 +608,24 @@ export class VoiceController {
           },
           {
             onClosed: (closed) => {
+              if (isStale()) return;
               void this.stopCall(closed.error?.message);
             },
           },
         );
+        if (isStale()) {
+          await sub.release().catch(() => sub());
+          return;
+        }
         this.activeSubscription = sub;
         await sub.ready;
+        if (isStale()) {
+          await this.teardownCallResources();
+          return;
+        }
       }
     } catch (error) {
+      if (isStale()) return;
       const message = error instanceof Error ? error.message : String(error);
       await this.teardownCallResources();
       this.update({
@@ -642,11 +691,13 @@ export class VoiceController {
   }
 
   async stopCall(notice?: string): Promise<void> {
+    this.callAttemptId += 1;
     if (
       this.snapshot.callStatus === "idle" &&
       !this.activeCallDriver &&
       !this.activeWsBridge &&
-      !this.activeSubscription
+      !this.activeSubscription &&
+      !this.releaseAudioOwner
     ) {
       return;
     }
@@ -706,7 +757,7 @@ export class VoiceController {
     });
     if (this.snapshot.callStatus === "connected") {
       if (this.activeCallDriver && agentId) {
-        this.activeCallDriver.sendText(
+        this.activeCallDriver.sendContextNote(
           `[Paseo Context Update] The user switched focus to agent "${title ?? agentId}" (${agentId}). Call get_focused_agent_context if needed.`,
         );
         this.restartWebRtcWatcher();
@@ -788,13 +839,23 @@ export class VoiceController {
     }
     if (
       this.snapshot.dictationStatus === "connecting" ||
-      this.snapshot.dictationStatus === "listening"
+      this.snapshot.dictationStatus === "listening" ||
+      this.snapshot.dictationStatus === "committing"
     ) {
       return;
     }
 
+    const attempt = ++this.dictationAttemptId;
+    this.update({
+      dictationStatus: "connecting",
+      dictationPreview: "",
+      error: null,
+    });
+    const isStale = () => this.disposed || this.dictationAttemptId !== attempt;
+
     if (this.snapshot.callStatus !== "idle") {
       await this.stopCall();
+      if (isStale()) return;
     }
 
     const releaseOwner = await this.deps.coordinator.claim(this.deps.hostId, {
@@ -806,13 +867,11 @@ export class VoiceController {
         await this.stopDictation();
       },
     });
+    if (isStale()) {
+      releaseOwner();
+      return;
+    }
     this.releaseAudioOwner = releaseOwner;
-
-    this.update({
-      dictationStatus: "connecting",
-      dictationPreview: "",
-      error: null,
-    });
 
     try {
       if (this.settings.transport === "webrtc") {
@@ -820,24 +879,33 @@ export class VoiceController {
           exchangeSdp: async (sdpOffer) =>
             this.deps.rpc(webrtcDictationConnectRpc, { sdpOffer }),
           onReady: () => {
+            if (isStale()) return;
             this.update({ dictationStatus: "listening" });
           },
           onDelta: (_itemId, delta) => {
+            if (isStale()) return;
             this.update({
               dictationPreview: `${this.snapshot.dictationPreview}${delta}`.slice(-240),
             });
           },
           onCompleted: (_itemId, text) => {
+            if (this.disposed) return;
             this.insertDictatedText(text);
             this.update({ dictationPreview: "" });
           },
           onError: (message) => {
+            if (isStale()) return;
             this.update({ dictationStatus: "error", error: message });
           },
           onClosed: () => {
+            if (isStale()) return;
             void this.stopDictation();
           },
         });
+        if (isStale()) {
+          await handle.close().catch(() => {});
+          return;
+        }
         this.activeDictationDriver = handle;
       } else {
         const sessionId = randomSessionId("ws_dict");
@@ -847,13 +915,18 @@ export class VoiceController {
           mode: "dictation",
           shouldSuppressUplink: () => false,
           onAudioChunkBase64: (audioBase64) => {
-            if (this.activeWsSessionId !== sessionId) return;
+            if (isStale() || this.activeWsSessionId !== sessionId) return;
             void this.deps.rpc(wsSendAudioRpc, { sessionId, audioBase64 }).catch(() => {});
           },
           onError: (message) => {
+            if (isStale()) return;
             this.update({ dictationStatus: "error", error: message });
           },
         });
+        if (isStale()) {
+          await bridge.close().catch(() => {});
+          return;
+        }
         this.activeWsBridge = bridge;
 
         const sub = this.deps.subscribe(
@@ -861,30 +934,51 @@ export class VoiceController {
           { sessionId },
           (event) => {
             if (event.type === "ready") {
-              this.update({ dictationStatus: "listening" });
+              if (!isStale()) this.update({ dictationStatus: "listening" });
             } else if (event.type === "delta") {
-              this.update({
-                dictationPreview: `${this.snapshot.dictationPreview}${event.delta}`.slice(-240),
-              });
+              if (!isStale()) {
+                this.update({
+                  dictationPreview: `${this.snapshot.dictationPreview}${event.delta}`.slice(-240),
+                });
+              }
             } else if (event.type === "completed") {
-              this.insertDictatedText(event.text);
-              this.update({ dictationPreview: "" });
+              if (!this.disposed) {
+                this.insertDictatedText(event.text);
+                this.update({ dictationPreview: "" });
+              }
+              this.resolveDictationCommit?.();
+              this.resolveDictationCommit = null;
             } else if (event.type === "error") {
-              this.update({ dictationStatus: "error", error: event.message });
+              if (!isStale()) this.update({ dictationStatus: "error", error: event.message });
+              this.resolveDictationCommit?.();
+              this.resolveDictationCommit = null;
             } else if (event.type === "closed") {
-              void this.stopDictation();
+              this.resolveDictationCommit?.();
+              this.resolveDictationCommit = null;
+              if (!isStale()) void this.stopDictation();
             }
           },
           {
             onClosed: () => {
-              void this.stopDictation();
+              this.resolveDictationCommit?.();
+              this.resolveDictationCommit = null;
+              if (!isStale()) void this.stopDictation();
             },
           },
         );
+        if (isStale()) {
+          await sub.release().catch(() => sub());
+          return;
+        }
         this.activeSubscription = sub;
         await sub.ready;
+        if (isStale()) {
+          await this.teardownCallResources();
+          return;
+        }
       }
     } catch (error) {
+      if (isStale()) return;
       const message = error instanceof Error ? error.message : String(error);
       await this.stopDictation();
       this.update({ dictationStatus: "error", error: message });
@@ -892,6 +986,7 @@ export class VoiceController {
   }
 
   async stopDictation(): Promise<void> {
+    this.dictationAttemptId += 1;
     if (
       this.snapshot.dictationStatus === "idle" &&
       !this.activeDictationDriver &&
@@ -910,10 +1005,26 @@ export class VoiceController {
     } else if (this.activeWsSessionId && this.activeWsSessionId.startsWith("ws_dict")) {
       const sid = this.activeWsSessionId;
       this.update({ dictationStatus: "committing" });
+      const completedOrTimedOut = new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (this.resolveDictationCommit === done) {
+            this.resolveDictationCommit = null;
+          }
+          resolve();
+        };
+        const timer = setTimeout(done, 1800);
+        this.resolveDictationCommit = done;
+      });
       await this.deps
         .rpc(wsControlRpc, { sessionId: sid, command: { action: "commit" } })
-        .catch(() => {});
-      await new Promise<void>((resolve) => setTimeout(() => resolve(), 350));
+        .catch(() => {
+          this.resolveDictationCommit?.();
+        });
+      await completedOrTimedOut;
       await this.teardownCallResources();
     }
 

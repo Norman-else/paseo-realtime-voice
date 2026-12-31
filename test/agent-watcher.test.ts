@@ -213,4 +213,68 @@ describe("startAgentWatcher", () => {
 
     await stop();
   });
+
+  test("deduplicates the same permission emitted by both agents.subscribe and subscribeAttention", async () => {
+    const updateListeners = new Set<(update: any) => void>();
+    const attentionListeners = new Set<(event: any) => void>();
+    const perm = { id: "perm_dup_1", name: "bash", title: "Run deploy" };
+
+    const fakePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [{ agent: { id: "ag_1", title: "Deployer", status: "running", pendingPermissions: [] } }],
+          subscription: { release: async () => {} },
+        }),
+        subscribe: (fn: (u: any) => void) => {
+          updateListeners.add(fn);
+          return () => updateListeners.delete(fn);
+        },
+        subscribeAttention: (fn: (e: any) => void) => {
+          attentionListeners.add(fn);
+          const unsub = () => attentionListeners.delete(fn);
+          return Object.assign(unsub, { ready: Promise.resolve(), release: async () => unsub() });
+        },
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: { id, title: "Deployer", status: "running", pendingPermissions: [perm] },
+          }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+        }),
+      },
+    } as unknown as PaseoLike;
+
+    const events: VoiceAgentEvent[] = [];
+    const stop = await startAgentWatcher({
+      paseo: fakePaseo,
+      getTrackedIds: () => new Set(["ag_1"]),
+      getFocusMode: () => "follow_active",
+      onEvent: (ev) => events.push(ev),
+    });
+
+    for (const fn of updateListeners) {
+      fn({
+        kind: "upsert",
+        agent: {
+          id: "ag_1",
+          title: "Deployer",
+          status: "running",
+          updatedAt: "2026-12-31T01:00:00Z",
+          pendingPermissions: [perm],
+        },
+      });
+    }
+    for (const fn of attentionListeners) {
+      fn({
+        type: "attention",
+        agentId: "ag_1",
+        reason: "permission",
+        timestamp: "2026-12-31T01:00:01Z",
+      });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(events.length, 1, `expected 1 deduplicated permission event, got ${events.length}`);
+    assert.equal(events[0].type, "agent_permission");
+    await stop();
+  });
 });

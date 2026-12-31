@@ -19,6 +19,15 @@ describe("normalizeRealtimeEndpoints", () => {
     );
   });
 
+  test("appends /v1 when bare api.openai.com origin is configured without path", () => {
+    const endpoints = normalizeRealtimeEndpoints("https://api.openai.com");
+    assert.equal(endpoints.callsHttpUrl, "https://api.openai.com/v1/realtime/calls");
+    assert.equal(
+      endpoints.realtimeWsUrl({ model: "gpt-realtime" }),
+      "wss://api.openai.com/v1/realtime?model=gpt-realtime",
+    );
+  });
+
   test("supports custom http proxy baseUrl and transcription query", () => {
     const endpoints = normalizeRealtimeEndpoints("http://127.0.0.1:8787/proxy///");
     assert.equal(endpoints.callsHttpUrl, "http://127.0.0.1:8787/proxy/realtime/calls");

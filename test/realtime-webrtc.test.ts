@@ -72,4 +72,30 @@ describe("exchangeWebRtcSdp", () => {
       },
     );
   });
+
+  test("aborts hung SDP fetch after timeoutMs", async () => {
+    let signalAborted = false;
+    const hungFetch = ((_url: string | URL, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          signalAborted = true;
+          reject(new Error("Request timed out"));
+        });
+      });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        exchangeWebRtcSdp({
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: "sk-timeout-1234",
+          sdpOffer: "v=0\r\n",
+          sessionConfig: { type: "realtime", model: "gpt-realtime" },
+          fetchImpl: hungFetch,
+          timeoutMs: 30,
+        }),
+      /timed out/i,
+    );
+    assert.equal(signalAborted, true);
+  });
 });

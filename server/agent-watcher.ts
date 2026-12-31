@@ -21,11 +21,39 @@ export async function startAgentWatcher(input: {
   const lastPermissionCount = new Map<string, number>();
   const agentTitles = new Map<string, string>();
   const seenKeys = new Set<string>();
+  const recentPermissionTimestamps = new Map<string, number>();
   let closed = false;
+  const PERMISSION_COOLDOWN_MS = 10_000;
 
   const shouldWatch = (agentId: string): boolean => {
     if (getFocusMode() === "global") return true;
     return getTrackedIds().has(agentId);
+  };
+
+  const makePermissionDedupeKey = (agentId: string, permId: string | null, label: string): string => {
+    if (permId) return `permission:${agentId}:id:${permId}`;
+    return `permission:${agentId}:label:${label}`;
+  };
+
+  const emitPermissionOnce = (
+    agentId: string,
+    agentTitle: string,
+    permId: string | null,
+    label: string,
+    summary: string,
+  ) => {
+    const key = makePermissionDedupeKey(agentId, permId, label);
+    const now = Date.now();
+    const prevTs = recentPermissionTimestamps.get(key);
+    if (prevTs !== undefined && now - prevTs < PERMISSION_COOLDOWN_MS) return;
+    recentPermissionTimestamps.set(key, now);
+    emitOnce({
+      type: "agent_permission",
+      agentId,
+      agentTitle,
+      summary,
+      eventKey: key,
+    });
   };
 
   const emitOnce = (event: VoiceAgentEvent) => {
@@ -54,7 +82,9 @@ export async function startAgentWatcher(input: {
     }
   }
 
-  async function summarizePermission(agentId: string): Promise<{ title: string; summary: string }> {
+  async function summarizePermission(
+    agentId: string,
+  ): Promise<{ title: string; permId: string | null; label: string; summary: string }> {
     let title = agentTitles.get(agentId) ?? agentId;
     try {
       const refreshed = await paseo.agents.ref(agentId).refresh();
@@ -65,12 +95,15 @@ export async function startAgentWatcher(input: {
         const first = Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions[0] : null;
         if (first) {
           const p = first as unknown as Record<string, unknown>;
+          const permId = typeof p.id === "string" && p.id.length > 0 ? p.id : null;
           const label =
             (typeof p.title === "string" && p.title) ||
             (typeof p.name === "string" && p.name) ||
             "tool action";
           return {
             title,
+            permId,
+            label,
             summary: trimSummary(
               `Waiting for permission approval in Paseo UI: ${label}.`,
             ),
@@ -82,6 +115,8 @@ export async function startAgentWatcher(input: {
     }
     return {
       title,
+      permId: null,
+      label: "tool action",
       summary: "Waiting for permission approval in Paseo UI.",
     };
   }
@@ -150,17 +185,18 @@ export async function startAgentWatcher(input: {
       });
     } else if (permCount > prevPerms) {
       const first = (agent.pendingPermissions?.[0] ?? null) as unknown as Record<string, unknown> | null;
+      const permId = first && typeof first.id === "string" && first.id.length > 0 ? first.id : null;
       const label =
         (first && typeof first.title === "string" && first.title) ||
         (first && typeof first.name === "string" && first.name) ||
         "tool action";
-      emitOnce({
-        type: "agent_permission",
-        agentId: agent.id,
-        agentTitle: title,
-        summary: trimSummary(`Waiting for permission approval in Paseo UI: ${label}.`),
-        eventKey: `permission:${agent.id}:${permCount}:${stamp}`,
-      });
+      emitPermissionOnce(
+        agent.id,
+        title,
+        permId,
+        label,
+        trimSummary(`Waiting for permission approval in Paseo UI: ${label}.`),
+      );
     }
   });
 
@@ -168,16 +204,8 @@ export async function startAgentWatcher(input: {
     if (closed || event.type !== "attention") return;
     if (!shouldWatch(event.agentId)) return;
     if (event.reason === "permission") {
-      const eventKey = `permission:${event.agentId}:${event.timestamp}`;
-      if (seenKeys.has(eventKey)) return;
-      void summarizePermission(event.agentId).then(({ title, summary }) => {
-        emitOnce({
-          type: "agent_permission",
-          agentId: event.agentId,
-          agentTitle: title,
-          summary,
-          eventKey,
-        });
+      void summarizePermission(event.agentId).then(({ title, permId, label, summary }) => {
+        emitPermissionOnce(event.agentId, title, permId, label, summary);
       });
     }
   });

@@ -6,6 +6,7 @@ import { VoiceController, type VoiceRuntimeDriver, type ActiveVoiceDriverHandle 
 
 function createFakeDriver() {
   const sentAnnouncements: string[] = [];
+  const sentContextNotes: string[] = [];
   let closedCount = 0;
   let muted = false;
   let currentCallbacks: any = null;
@@ -22,6 +23,9 @@ function createFakeDriver() {
         interrupt: () => {},
         sendText: (text) => {
           sentAnnouncements.push(text);
+        },
+        sendContextNote: (text) => {
+          sentContextNotes.push(text);
         },
         close: async () => {
           closedCount += 1;
@@ -45,6 +49,7 @@ function createFakeDriver() {
   return {
     driver,
     sentAnnouncements,
+    sentContextNotes,
     getClosedCount: () => closedCount,
     getMuted: () => muted,
     getCallbacks: () => currentCallbacks,
@@ -190,6 +195,140 @@ describe("VoiceController", () => {
     assert.match(controller.getSnapshot().lastNotice ?? "", /idle|timeout|超时/i);
     assert.equal(fake.getClosedCount(), 1);
 
+    await controller.dispose();
+  });
+
+  test("stopCall during in-flight startWebRtcVoice immediately closes the late handle without leaking mic", async () => {
+    let resolveStart!: (h: ActiveVoiceDriverHandle) => void;
+    let lateHandleClosed = false;
+
+    const slowDriver: VoiceRuntimeDriver = {
+      isSupported: () => true,
+      startWebRtcVoice: () =>
+        new Promise((resolve) => {
+          resolveStart = resolve;
+        }),
+      startWebRtcDictation: async () => ({ commitAndClose: async () => {}, close: async () => {} }),
+      startWsAudioBridge: async () => ({
+        setMuted: () => {},
+        enqueuePcm16Base64: () => {},
+        flushPlayback: () => {},
+        setAssistantSpeaking: () => {},
+        close: async () => {},
+      }),
+    };
+
+    const coord = new AudioCoordinator();
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: slowDriver,
+      coordinator: coord,
+      rpc: async () => ({}) as any,
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+      getFocusedComposer: () => null,
+    });
+
+    const startPromise = controller.startCall({ focusedAgentId: "ag_1" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(controller.getSnapshot().callStatus, "connecting");
+
+    // User cancels while WebRTC handshake is still in flight
+    await controller.stopCall("User canceled");
+    assert.equal(controller.getSnapshot().callStatus, "idle");
+
+    // Late promise resolves -> controller MUST close handle immediately & remain idle
+    resolveStart({
+      setMuted: () => {},
+      interrupt: () => {},
+      sendText: () => {},
+      sendContextNote: () => {},
+      close: async () => {
+        lateHandleClosed = true;
+      },
+    });
+    await startPromise;
+
+    assert.equal(lateHandleClosed, true, "late-resolving handle must be closed immediately");
+    assert.equal(controller.getSnapshot().callStatus, "idle");
+    assert.equal(coord.getActiveHostId(), null);
+  });
+
+  test("setFocus sends silent context note without triggering sendText/response.create", async () => {
+    const fake = createFakeDriver();
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: async () => ({}) as any,
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+      getFocusedComposer: () => null,
+    });
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS, idleTimeoutMinutes: 0 });
+    await controller.startCall({ focusedAgentId: "ag_1" });
+
+    controller.setFocus("ag_2", "Worker Two");
+    assert.equal(fake.sentAnnouncements.length, 0, "setFocus must not call sendText");
+    assert.equal(fake.sentContextNotes.length, 1);
+    assert.match(fake.sentContextNotes[0], /ag_2/);
+
+    await controller.dispose();
+  });
+
+  test("syncSettings with unchanged values while idle does not emit spurious store updates", () => {
+    const fake = createFakeDriver();
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: async () => ({}) as any,
+      subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }),
+      getFocusedComposer: () => null,
+    });
+
+    let notifications = 0;
+    controller.subscribe(() => {
+      notifications += 1;
+    });
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS });
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS });
+    assert.equal(notifications, 0, "unchanged settings must not trigger re-renders");
+  });
+
+  test("WS stopDictation waits for completed transcript arriving >350ms after commit", async () => {
+    const fake = createFakeDriver();
+    let dictPush: ((ev: any) => void) | null = null;
+    const inserted: string[] = [];
+
+    const controller = new VoiceController({
+      hostId: "host_vps",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: (async (_contract: any, input: any) => {
+        if (input?.command?.action === "commit") {
+          setTimeout(() => {
+            dictPush?.({ type: "completed", itemId: "d1", text: "remote vps phrase" });
+          }, 480);
+        }
+        return { ok: true };
+      }) as any,
+      subscribe: (_contract, _input, onEvent) => {
+        dictPush = onEvent as any;
+        setTimeout(() => dictPush?.({ type: "ready" }), 5);
+        return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} });
+      },
+      getFocusedComposer: () => ({
+        prompt: "",
+        insertText: (text: string) => inserted.push(text),
+      }),
+    });
+
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS, transport: "websocket" });
+    await controller.startDictation();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(controller.getSnapshot().dictationStatus, "listening");
+
+    await controller.stopDictation();
+    assert.deepEqual(inserted, ["remote vps phrase"]);
     await controller.dispose();
   });
 });

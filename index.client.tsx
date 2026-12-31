@@ -56,7 +56,7 @@ export default function contribute(client: PluginClientContext) {
       return {
         voiceMode: cfg.takeoverNativeVoiceMode,
         dictation: cfg.takeoverNativeDictation,
-        isCallActive: snap.callStatus === "connected" || snap.callStatus === "connecting",
+        isCallActive: snap.callStatus === "connected",
       };
     },
     hasFocusedHostComposer: () => client.composers({ focused: true }).length > 0,
@@ -70,9 +70,10 @@ export default function contribute(client: PluginClientContext) {
     },
     onDictationPress: () => {
       const snap = controller.getSnapshot();
+      const cfg = controller.getSettings();
       if (snap.callStatus === "connected") {
         controller.toggleMute();
-      } else {
+      } else if (cfg.takeoverNativeDictation) {
         void controller.toggleDictation();
       }
     },

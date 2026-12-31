@@ -7,6 +7,7 @@ import {
   SettingsAction,
   SettingsCard,
   SettingsInput,
+  type SettingsInputHandle,
   SettingsRow,
   SettingsSection,
   SettingsSelect,
@@ -15,7 +16,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   credentialsClearRpc,
@@ -45,6 +46,7 @@ export function createSettingsScreen(controller: VoiceController) {
       queryFn: () => getCredStatus({}),
     });
 
+    const apiKeyInputRef = useRef<SettingsInputHandle>(null);
     const [apiKeyDraft, setApiKeyDraft] = useState("");
     const [draft, setDraft] = useState<RealtimeSettingsValues>(DEFAULT_REALTIME_SETTINGS);
     const [idleMinutesText, setIdleMinutesText] = useState(
@@ -52,6 +54,7 @@ export function createSettingsScreen(controller: VoiceController) {
     );
     const [dirty, setDirty] = useState(false);
 
+    const settingsRevision = settings.status === "ready" ? settings.revision : null;
     useEffect(() => {
       if (settings.status === "ready") {
         controller.syncSettings(settings.values);
@@ -60,12 +63,13 @@ export function createSettingsScreen(controller: VoiceController) {
           setIdleMinutesText(String(settings.values.idleTimeoutMinutes));
         }
       }
-    }, [settings, dirty]);
+    }, [settings.status, settingsRevision, dirty]);
 
     const saveKeyMutation = useMutation({
       mutationFn: (key: string) => saveCredKey({ apiKey: key }),
       onSuccess: (next) => {
         setApiKeyDraft("");
+        apiKeyInputRef.current?.replaceText("");
         queryClient.setQueryData(["paseo-realtime-voice", "credentials", host.id], next);
         toast.show("OpenAI API key saved on host.", { variant: "success" });
       },
@@ -142,6 +146,7 @@ export function createSettingsScreen(controller: VoiceController) {
           <SettingsCard>
             <SettingsRow label="Host credential status" hint={credHint} />
             <SettingsInput
+              ref={apiKeyInputRef}
               label="Save API Key (write-only)"
               hint="Stored with 0600 permissions inside this daemon's plugin-data folder. Never returned to clients."
               placeholder="sk-..."

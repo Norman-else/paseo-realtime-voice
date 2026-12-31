@@ -283,6 +283,9 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
 
       let focusedTitleFromSdp: string | null = null;
       let readyFired = false;
+      let audioOutputActive = false;
+      let pendingToolCalls = 0;
+      let pendingToolResponseCreate = false;
       const fireReady = () => {
         if (readyFired || closed) return;
         readyFired = true;
@@ -303,17 +306,27 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         }
         const type = String(msg.type ?? "");
         if (type === "input_audio_buffer.speech_started") {
+          audioOutputActive = false;
           opts.onSpeakingState("listening");
         } else if (type === "input_audio_buffer.speech_stopped" || type === "response.created") {
           opts.onSpeakingState("thinking");
-        } else if (
-          type === "output_audio_buffer.started" ||
-          type === "response.output_audio.delta" ||
-          type === "response.audio.delta"
-        ) {
+        } else if (type === "output_audio_buffer.started") {
+          audioOutputActive = true;
           opts.onSpeakingState("speaking");
-        } else if (type === "output_audio_buffer.stopped" || type === "response.done") {
-          opts.onSpeakingState("idle");
+        } else if (type === "response.output_audio.delta" || type === "response.audio.delta") {
+          opts.onSpeakingState("speaking");
+        } else if (
+          type === "output_audio_buffer.stopped" ||
+          type === "output_audio_buffer.cleared"
+        ) {
+          audioOutputActive = false;
+          if (pendingToolCalls === 0) {
+            opts.onSpeakingState("idle");
+          }
+        } else if (type === "response.done") {
+          if (!audioOutputActive && pendingToolCalls === 0) {
+            opts.onSpeakingState("idle");
+          }
         } else if (
           type === "response.output_audio_transcript.delta" ||
           type === "response.audio_transcript.delta"
@@ -352,38 +365,50 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           const callId = String(msg.call_id ?? `call_${Date.now()}`);
           const name = String(msg.name ?? "");
           const argumentsJson = typeof msg.arguments === "string" ? msg.arguments : "{}";
+          pendingToolCalls += 1;
+          pendingToolResponseCreate = true;
           opts.onToolActivity(name);
+
+          const submitOutput = (outputJson: string) => {
+            pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+            if (closed) return;
+            if (pendingToolCalls === 0) {
+              opts.onToolActivity(null);
+            }
+            sendDc({
+              type: "conversation.item.create",
+              item: {
+                type: "function_call_output",
+                call_id: callId,
+                output: outputJson,
+              },
+            });
+            if (pendingToolCalls === 0 && pendingToolResponseCreate) {
+              pendingToolResponseCreate = false;
+              sendDc({ type: "response.create" });
+            }
+          };
+
           void opts
             .executeTool({ callId, name, argumentsJson })
             .then((outputJson) => {
-              opts.onToolActivity(null);
-              sendDc({
-                type: "conversation.item.create",
-                item: {
-                  type: "function_call_output",
-                  call_id: callId,
-                  output: outputJson,
-                },
-              });
-              sendDc({ type: "response.create" });
+              submitOutput(outputJson);
             })
             .catch((err) => {
-              opts.onToolActivity(null);
               const errMsg = err instanceof Error ? err.message : String(err);
-              sendDc({
-                type: "conversation.item.create",
-                item: {
-                  type: "function_call_output",
-                  call_id: callId,
-                  output: JSON.stringify({ ok: false, error: errMsg }),
-                },
-              });
-              sendDc({ type: "response.create" });
+              submitOutput(JSON.stringify({ ok: false, error: errMsg }));
             });
         } else if (type === "error") {
+          const errCode = typeof msg.error?.code === "string" ? msg.error.code : "";
           const message =
             typeof msg.error?.message === "string" ? msg.error.message : "Realtime API error";
           opts.onError(message);
+          if (errCode !== "conversation_already_has_active_response") {
+            audioOutputActive = false;
+            if (pendingToolCalls === 0) {
+              opts.onSpeakingState("idle");
+            }
+          }
         }
       };
 
@@ -423,6 +448,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           }
         },
         interrupt() {
+          audioOutputActive = false;
           sendDc({ type: "response.cancel" });
           sendDc({ type: "output_audio_buffer.clear" });
         },
@@ -436,6 +462,16 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
             },
           });
           sendDc({ type: "response.create" });
+        },
+        sendContextNote(text: string) {
+          sendDc({
+            type: "conversation.item.create",
+            item: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text }],
+            },
+          });
         },
         close,
       };
@@ -479,6 +515,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
 
       const dc = pc.createDataChannel("oai-events");
       let readyFired = false;
+      let resolvePendingCommit: (() => void) | null = null;
       const fireReady = () => {
         if (readyFired || closed) return;
         readyFired = true;
@@ -504,10 +541,14 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           if (text) {
             opts.onCompleted(String(msg.item_id ?? `dict_${Date.now()}`), text);
           }
+          resolvePendingCommit?.();
+          resolvePendingCommit = null;
         } else if (type === "error") {
           opts.onError(
             typeof msg.error?.message === "string" ? msg.error.message : "Dictation error",
           );
+          resolvePendingCommit?.();
+          resolvePendingCommit = null;
         }
       };
 
@@ -515,6 +556,8 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         if (closed) return;
         if (pc.connectionState === "connected") fireReady();
         else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+          resolvePendingCommit?.();
+          resolvePendingCommit = null;
           opts.onClosed("Dictation connection closed.");
         }
       };
@@ -533,12 +576,24 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
       return {
         async commitAndClose() {
           if (!closed && dc.readyState === "open") {
+            const waitDone = new Promise<void>((resolve) => {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (resolvePendingCommit === finish) resolvePendingCommit = null;
+                resolve();
+              };
+              const timer = setTimeout(finish, 1800);
+              resolvePendingCommit = finish;
+            });
             try {
               dc.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+              await waitDone;
             } catch {
-              // ignore
+              resolvePendingCommit?.();
             }
-            await new Promise<void>((resolve) => setTimeout(() => resolve(), 350));
           }
           await close();
         },

@@ -268,4 +268,139 @@ describe("RealtimeWsManager", () => {
       await server.close();
     }
   });
+
+  test("aborting during connect cleans up session and never leaks agent watcher", async () => {
+    const server = await startMockRealtimeServer();
+    const manager = new RealtimeWsManager();
+    const controller = new AbortController();
+    let listSubReleased = false;
+
+    const slowPaseo = {
+      ...makeSimplePaseo(),
+      workspaces: {
+        list: async () => {
+          await new Promise((r) => setTimeout(r, 35));
+          return { entries: [] };
+        },
+      },
+      agents: {
+        ...makeSimplePaseo().agents,
+        list: async () => ({
+          entries: [],
+          subscription: {
+            release: async () => {
+              listSubReleased = true;
+            },
+          },
+        }),
+      },
+    } as unknown as PaseoLike;
+
+    try {
+      const startPromise = manager.startVoiceSession({
+        sessionId: "abort_race_1",
+        apiKey: "sk-abort-1234",
+        settings: {
+          ...DEFAULT_REALTIME_SETTINGS,
+          baseUrl: server.baseUrl,
+          autoAnnounce: true,
+        },
+        paseo: slowPaseo,
+        hostName: "US VPS Claude",
+        focusMode: "follow_active",
+        signal: controller.signal,
+        push: async () => {},
+      });
+
+      // Abort mid-connect while initial context briefing is awaiting
+      setTimeout(() => controller.abort(), 10);
+      const cleanup = await startPromise;
+      await cleanup();
+
+      // Dead session must not stay registered in manager
+      assert.equal(manager.sendAudio("abort_race_1", "AAAA"), false);
+      assert.equal(server.received.length, 0, "must not open upstream WS after abort");
+      // If watcher was ever started it must have been released; here it shouldn't even start
+      assert.equal(listSubReleased, false);
+    } finally {
+      await manager.closeAll();
+      await server.close();
+    }
+  });
+
+  test("error event resets responseInFlight so queued announcements are not permanently starved, and parallel tools batch response.create", async () => {
+    const server = await startMockRealtimeServer();
+    const updateRef: { emit?: (u: any) => void } = {};
+    const manager = new RealtimeWsManager();
+    const controller = new AbortController();
+
+    try {
+      const cleanup = await manager.startVoiceSession({
+        sessionId: "sess_edge",
+        apiKey: "sk-edge-1234",
+        settings: {
+          ...DEFAULT_REALTIME_SETTINGS,
+          baseUrl: server.baseUrl,
+          autoAnnounce: true,
+        },
+        paseo: makeSimplePaseo(updateRef),
+        hostName: "US VPS Claude",
+        focusedAgentId: "ag_1",
+        focusMode: "follow_active",
+        signal: controller.signal,
+        push: async () => {},
+      });
+
+      await waitFor(() => server.received.length === 1 && server.received[0].messages.length >= 1);
+      const upstream = server.sockets[0];
+
+      // 1. Response starts, then errors without response.done -> must release responseInFlight
+      upstream.send(JSON.stringify({ type: "response.created" }));
+      upstream.send(JSON.stringify({ type: "error", error: { message: "transient error" } }));
+      await new Promise((r) => setTimeout(r, 20));
+
+      updateRef.emit?.({
+        kind: "upsert",
+        agent: { id: "ag_1", title: "Worker One", status: "idle", updatedAt: "t_err_recover", pendingPermissions: [] },
+      });
+      await waitFor(() =>
+        server.received[0].messages.some(
+          (m) => m.type === "conversation.item.create" && m.item?.role === "user",
+        ),
+      );
+
+      // 2. Parallel tool calls in one turn should submit outputs and emit only ONE response.create
+      upstream.send(JSON.stringify({ type: "response.done" }));
+      const beforeCount = server.received[0].messages.filter((m) => m.type === "response.create").length;
+      upstream.send(
+        JSON.stringify({
+          type: "response.function_call_arguments.done",
+          call_id: "c1",
+          name: "list_workspaces",
+          arguments: "{}",
+        }),
+      );
+      upstream.send(
+        JSON.stringify({
+          type: "response.function_call_arguments.done",
+          call_id: "c2",
+          name: "list_agents",
+          arguments: "{}",
+        }),
+      );
+      await waitFor(
+        () =>
+          server.received[0].messages.filter((m) => m.item?.type === "function_call_output").length ===
+          2,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      const afterCount = server.received[0].messages.filter((m) => m.type === "response.create").length;
+      assert.equal(afterCount - beforeCount, 1, "parallel tool calls should coalesce into one response.create");
+
+      await cleanup();
+    } finally {
+      await manager.closeAll();
+      await server.close();
+    }
+  });
 });

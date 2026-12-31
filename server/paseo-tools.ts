@@ -135,12 +135,20 @@ export interface ExecutePaseoToolResult {
 function serializeBounded(payload: unknown): string {
   const raw = JSON.stringify(payload);
   if (raw.length <= MAX_TOOL_OUTPUT_CHARS) return raw;
-  const truncated = raw.slice(0, MAX_TOOL_OUTPUT_CHARS - 80);
-  return JSON.stringify({
-    ok: true,
-    truncated: true,
-    preview: truncated,
-  });
+  let maxPreview = MAX_TOOL_OUTPUT_CHARS - 80;
+  while (maxPreview > 0) {
+    const candidate = JSON.stringify({
+      ok: true,
+      truncated: true,
+      preview: raw.slice(0, maxPreview),
+    });
+    if (candidate.length <= MAX_TOOL_OUTPUT_CHARS) {
+      return candidate;
+    }
+    const overflow = candidate.length - MAX_TOOL_OUTPUT_CHARS;
+    maxPreview -= Math.max(64, overflow);
+  }
+  return JSON.stringify({ ok: true, truncated: true, preview: "" });
 }
 
 function errorOutput(message: string): ExecutePaseoToolResult {

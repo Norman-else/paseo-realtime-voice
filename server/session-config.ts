@@ -19,7 +19,10 @@ export function normalizeRealtimeEndpoints(baseUrl: string): NormalizedRealtimeE
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error(`Realtime baseUrl must use http:// or https:// (got ${parsed.protocol})`);
   }
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  let cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (cleanPath === "" && parsed.hostname.toLowerCase() === "api.openai.com") {
+    cleanPath = "/v1";
+  }
   const httpBase = `${parsed.protocol}//${parsed.host}${cleanPath}`;
   const wsProtocol = parsed.protocol === "https:" ? "wss:" : "ws:";
   const wsBase = `${wsProtocol}//${parsed.host}${cleanPath}`;

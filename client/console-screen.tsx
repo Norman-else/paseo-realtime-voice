@@ -67,11 +67,12 @@ export function createVoiceConsoleScreen(
     const agentRefs = useAgents();
     const [typedInput, setTypedInput] = useState("");
 
+    const settingsRevision = settings.status === "ready" ? settings.revision : null;
     useEffect(() => {
       if (settings.status === "ready") {
         controller.syncSettings(settings.values);
       }
-    }, [settings]);
+    }, [settings.status, settingsRevision]);
 
     const fontSm = theme.fontSize?.sm ?? 12;
     const fontBase = theme.fontSize?.base ?? 14;

@@ -242,4 +242,35 @@ describe("executePaseoTool", () => {
     });
     assert.equal(JSON.parse(unknown.outputJson).ok, false);
   });
+
+  test("serializeBounded stays <= 6000 chars even when raw payload contains heavy JSON quotes", async () => {
+    const manyAgents = Array.from({ length: 50 }, (_, i) => ({
+      agent: {
+        id: `ag_${i}`,
+        title: `Agent "${i}" with "quotes" and path \\server\\share\\${"x".repeat(120)}`,
+        status: "running",
+        provider: "claude",
+        model: "claude-sonnet",
+        workspaceId: `ws_${i}`,
+        cwd: `/very/long/path/${"segment/".repeat(20)}`,
+        pendingPermissions: [],
+      },
+    }));
+    const fake = makeFakePaseo({
+      agents: {
+        list: async () => ({ entries: manyAgents }),
+      },
+    });
+    const res = await executePaseoTool(fake, {
+      name: "list_agents",
+      argumentsJson: JSON.stringify({ limit: 50 }),
+    });
+    assert.ok(
+      res.outputJson.length <= 6000,
+      `serialized output exceeded 6000 chars: ${res.outputJson.length}`,
+    );
+    const parsed = JSON.parse(res.outputJson);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.truncated, true);
+  });
 });

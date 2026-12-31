@@ -25,6 +25,7 @@ interface ActiveWsSession {
   apiKey: string;
   sendJson: (payload: Record<string, unknown>) => void;
   setFocus?: (agentId: string | null, focusMode?: FocusMode) => void;
+  markResponseInFlight?: () => void;
   close: (reason?: string) => Promise<void>;
 }
 
@@ -83,11 +84,19 @@ export class RealtimeWsManager {
 
     const { realtimeWsUrl } = normalizeRealtimeEndpoints(input.settings.baseUrl);
     const wsUrl = realtimeWsUrl({ model: input.settings.model });
+    if (input.signal.aborted) {
+      return async () => {};
+    }
+
     const { briefing, focusedAgentTitle } = await buildInitialContextBriefing(input.paseo, {
       focusedAgentId: input.focusedAgentId,
       workspaceId: input.workspaceId,
       hostName: input.hostName,
     });
+
+    if (input.signal.aborted) {
+      return async () => {};
+    }
 
     const sessionConfig = buildRealtimeSessionConfig({
       settings: input.settings,
@@ -100,6 +109,8 @@ export class RealtimeWsManager {
     let focusMode: FocusMode = input.focusMode;
     const trackedIds = new Set<string>(focusedAgentId ? [focusedAgentId] : []);
     let responseInFlight = false;
+    let pendingToolCalls = 0;
+    let pendingToolResponseCreate = false;
     const queuedAnnouncements: VoiceAgentEvent[] = [];
     let closed = false;
     let stopWatcher: (() => Promise<void>) | null = null;
@@ -109,6 +120,7 @@ export class RealtimeWsManager {
       headers: {
         Authorization: `Bearer ${input.apiKey}`,
       },
+      handshakeTimeout: 15_000,
       ...(agent ? { agent } : {}),
     });
 
@@ -123,7 +135,9 @@ export class RealtimeWsManager {
     };
 
     const flushQueuedAnnouncements = () => {
-      if (closed || responseInFlight || queuedAnnouncements.length === 0) return;
+      if (closed || responseInFlight || pendingToolCalls > 0 || queuedAnnouncements.length === 0) {
+        return;
+      }
       const batch = queuedAnnouncements.splice(0, queuedAnnouncements.length);
       const text = batch.map(formatAnnouncementPrompt).join("\n");
       sendJson({
@@ -138,9 +152,14 @@ export class RealtimeWsManager {
       responseInFlight = true;
     };
 
+    const onAbort = () => {
+      void closeSession("Client disconnected");
+    };
+
     const closeSession = async (reason?: string) => {
       if (closed) return;
       closed = true;
+      input.signal.removeEventListener("abort", onAbort);
       this.sessions.delete(input.sessionId);
       if (stopWatcher) {
         const release = stopWatcher;
@@ -163,23 +182,42 @@ export class RealtimeWsManager {
       }
     };
 
-    const onAbort = () => {
-      void closeSession("Client disconnected");
-    };
     input.signal.addEventListener("abort", onAbort, { once: true });
 
-    await new Promise<void>((resolve, reject) => {
-      const onOpen = () => {
-        ws.off("error", onConnectError);
-        resolve();
-      };
-      const onConnectError = (err: Error) => {
-        ws.off("open", onOpen);
-        reject(new Error(redactSecret(err.message || "WebSocket connection failed", input.apiKey)));
-      };
-      ws.once("open", onOpen);
-      ws.once("error", onConnectError);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (closed || input.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onOpen = () => {
+          ws.off("error", onConnectError);
+          ws.off("close", onEarlyClose);
+          resolve();
+        };
+        const onConnectError = (err: Error) => {
+          ws.off("open", onOpen);
+          ws.off("close", onEarlyClose);
+          reject(new Error(redactSecret(err.message || "WebSocket connection failed", input.apiKey)));
+        };
+        const onEarlyClose = () => {
+          ws.off("open", onOpen);
+          ws.off("error", onConnectError);
+          resolve();
+        };
+        ws.once("open", onOpen);
+        ws.once("error", onConnectError);
+        ws.once("close", onEarlyClose);
+      });
+    } catch (err) {
+      await closeSession("Connection failed");
+      throw err;
+    }
+
+    if (closed || input.signal.aborted) {
+      await closeSession("Aborted during connect");
+      return async () => {};
+    }
 
     this.sessions.set(input.sessionId, {
       kind: "voice",
@@ -190,6 +228,9 @@ export class RealtimeWsManager {
         focusedAgentId = nextAgentId ?? undefined;
         if (nextAgentId) trackedIds.add(nextAgentId);
         if (nextMode) focusMode = nextMode;
+      },
+      markResponseInFlight: () => {
+        responseInFlight = true;
       },
       close: closeSession,
     });
@@ -284,6 +325,8 @@ export class RealtimeWsManager {
         const callId = String(msg.call_id ?? `call_${Date.now()}`);
         const name = String(msg.name ?? "");
         const argumentsJson = typeof msg.arguments === "string" ? msg.arguments : "{}";
+        pendingToolCalls += 1;
+        pendingToolResponseCreate = true;
         safePush({
           type: "tool_event",
           callId,
@@ -292,13 +335,41 @@ export class RealtimeWsManager {
           summary: `Running ${name}...`,
         });
 
+        const finishOneTool = (outputJson: string, summary: string) => {
+          pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+          if (closed) return;
+          safePush({
+            type: "tool_event",
+            callId,
+            name,
+            phase: "finished",
+            summary,
+          });
+          sendJson({
+            type: "conversation.item.create",
+            item: {
+              type: "function_call_output",
+              call_id: callId,
+              output: outputJson,
+            },
+          });
+          if (pendingToolCalls === 0 && pendingToolResponseCreate) {
+            pendingToolResponseCreate = false;
+            sendJson({ type: "response.create" });
+            responseInFlight = true;
+          }
+        };
+
         void executePaseoTool(input.paseo, {
           name,
           argumentsJson,
           focusedAgentId,
         })
           .then((result) => {
-            if (closed) return;
+            if (closed) {
+              pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+              return;
+            }
             if (result.trackedAgentId) trackedIds.add(result.trackedAgentId);
             if (result.newFocusedAgentId) {
               focusedAgentId = result.newFocusedAgentId;
@@ -309,44 +380,11 @@ export class RealtimeWsManager {
                 agentTitle: result.newFocusedAgentTitle ?? result.newFocusedAgentId,
               });
             }
-            safePush({
-              type: "tool_event",
-              callId,
-              name,
-              phase: "finished",
-              summary: `Completed ${name}`,
-            });
-            sendJson({
-              type: "conversation.item.create",
-              item: {
-                type: "function_call_output",
-                call_id: callId,
-                output: result.outputJson,
-              },
-            });
-            sendJson({ type: "response.create" });
-            responseInFlight = true;
+            finishOneTool(result.outputJson, `Completed ${name}`);
           })
           .catch((err) => {
-            if (closed) return;
             const errMsg = err instanceof Error ? err.message : String(err);
-            safePush({
-              type: "tool_event",
-              callId,
-              name,
-              phase: "finished",
-              summary: `Failed ${name}: ${errMsg}`,
-            });
-            sendJson({
-              type: "conversation.item.create",
-              item: {
-                type: "function_call_output",
-                call_id: callId,
-                output: JSON.stringify({ ok: false, error: errMsg }),
-              },
-            });
-            sendJson({ type: "response.create" });
-            responseInFlight = true;
+            finishOneTool(JSON.stringify({ ok: false, error: errMsg }), `Failed ${name}: ${errMsg}`);
           });
         return;
       }
@@ -359,11 +397,17 @@ export class RealtimeWsManager {
       }
 
       if (type === "error") {
+        const errCode = typeof msg.error?.code === "string" ? msg.error.code : "";
         const rawErr =
           typeof msg.error?.message === "string"
             ? msg.error.message
             : JSON.stringify(msg.error ?? msg);
         safePush({ type: "error", message: redactSecret(rawErr, input.apiKey) });
+        if (errCode !== "conversation_already_has_active_response") {
+          responseInFlight = false;
+          safePush({ type: "state", speakingState: "idle" });
+          flushQueuedAnnouncements();
+        }
       }
     });
 
@@ -379,8 +423,8 @@ export class RealtimeWsManager {
       void closeSession(redactSecret(reasonText, input.apiKey));
     });
 
-    if (input.settings.autoAnnounce) {
-      stopWatcher = await startAgentWatcher({
+    if (input.settings.autoAnnounce && !closed && !input.signal.aborted) {
+      const watcherCleanup = await startAgentWatcher({
         paseo: input.paseo,
         getTrackedIds: () => trackedIds,
         getFocusMode: () => focusMode,
@@ -394,12 +438,16 @@ export class RealtimeWsManager {
           flushQueuedAnnouncements();
         },
       });
+      if (closed || input.signal.aborted) {
+        await watcherCleanup().catch(() => {});
+        return async () => {};
+      }
+      stopWatcher = watcherCleanup;
     }
 
     safePush({ type: "ready", focusedAgentTitle });
 
     return async () => {
-      input.signal.removeEventListener("abort", onAbort);
       await closeSession("Stopped");
     };
   }
@@ -416,6 +464,10 @@ export class RealtimeWsManager {
       await existing.close("Replaced by new dictation session");
     }
 
+    if (input.signal.aborted) {
+      return async () => {};
+    }
+
     const { realtimeWsUrl } = normalizeRealtimeEndpoints(input.settings.baseUrl);
     const wsUrl = realtimeWsUrl({ intent: "transcription" });
     const sessionConfig = buildDictationSessionConfig({
@@ -429,6 +481,7 @@ export class RealtimeWsManager {
       headers: {
         Authorization: `Bearer ${input.apiKey}`,
       },
+      handshakeTimeout: 15_000,
       ...(agent ? { agent } : {}),
     });
 
@@ -442,9 +495,14 @@ export class RealtimeWsManager {
       void input.push(event).catch(() => {});
     };
 
+    const onAbort = () => {
+      void closeSession("Client disconnected");
+    };
+
     const closeSession = async (reason?: string) => {
       if (closed) return;
       closed = true;
+      input.signal.removeEventListener("abort", onAbort);
       this.sessions.delete(input.sessionId);
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         try {
@@ -462,23 +520,42 @@ export class RealtimeWsManager {
       }
     };
 
-    const onAbort = () => {
-      void closeSession("Client disconnected");
-    };
     input.signal.addEventListener("abort", onAbort, { once: true });
 
-    await new Promise<void>((resolve, reject) => {
-      const onOpen = () => {
-        ws.off("error", onConnectError);
-        resolve();
-      };
-      const onConnectError = (err: Error) => {
-        ws.off("open", onOpen);
-        reject(new Error(redactSecret(err.message || "Dictation WebSocket failed", input.apiKey)));
-      };
-      ws.once("open", onOpen);
-      ws.once("error", onConnectError);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (closed || input.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onOpen = () => {
+          ws.off("error", onConnectError);
+          ws.off("close", onEarlyClose);
+          resolve();
+        };
+        const onConnectError = (err: Error) => {
+          ws.off("open", onOpen);
+          ws.off("close", onEarlyClose);
+          reject(new Error(redactSecret(err.message || "Dictation WebSocket failed", input.apiKey)));
+        };
+        const onEarlyClose = () => {
+          ws.off("open", onOpen);
+          ws.off("error", onConnectError);
+          resolve();
+        };
+        ws.once("open", onOpen);
+        ws.once("error", onConnectError);
+        ws.once("close", onEarlyClose);
+      });
+    } catch (err) {
+      await closeSession("Connection failed");
+      throw err;
+    }
+
+    if (closed || input.signal.aborted) {
+      await closeSession("Aborted during connect");
+      return async () => {};
+    }
 
     this.sessions.set(input.sessionId, {
       kind: "dictation",
@@ -600,6 +677,7 @@ export class RealtimeWsManager {
           },
         });
         session.sendJson({ type: "response.create" });
+        session.markResponseInFlight?.();
         return true;
       case "close":
         await session.close("Closed by user");

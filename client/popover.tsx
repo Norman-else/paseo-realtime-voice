@@ -33,11 +33,12 @@ export function createVoicePopover(
     const settings = useSettings(realtimeSettings);
     const tabAgentTitle = useAgent(agentId, (a) => a.title ?? a.id);
 
+    const settingsRevision = settings.status === "ready" ? settings.revision : null;
     useEffect(() => {
       if (settings.status === "ready") {
         controller.syncSettings(settings.values);
       }
-    }, [settings]);
+    }, [settings.status, settingsRevision]);
 
     const currentSettings: RealtimeSettingsValues =
       settings.status === "ready" ? settings.values : DEFAULT_REALTIME_SETTINGS;
