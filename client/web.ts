@@ -69,6 +69,12 @@ interface MinimalDomElement {
   id: string;
   title: string;
   disabled?: boolean;
+  scrollTop: number;
+  scrollLeft: number;
+  readonly scrollHeight: number;
+  readonly scrollWidth: number;
+  readonly clientHeight: number;
+  readonly clientWidth: number;
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   closest(selector: string): MinimalDomElement | null;
@@ -1190,9 +1196,12 @@ const OVERLAY_STYLE_ID = "paseo-realtime-voice-native-overlay-styles";
 
 function ensureOverlayStyles() {
   if (typeof document === "undefined" || !document || !document.head) return;
-  if (document.getElementById(OVERLAY_STYLE_ID)) return;
-  const style = document.createElement("style");
-  style.id = OVERLAY_STYLE_ID;
+  let style = document.getElementById(OVERLAY_STYLE_ID);
+  if (!style) {
+    style = document.createElement("style");
+    style.id = OVERLAY_STYLE_ID;
+    document.head.appendChild(style);
+  }
   style.textContent = `
     @keyframes paseo-rt-spin {
       from { transform: rotate(0deg); }
@@ -1223,8 +1232,14 @@ function ensureOverlayStyles() {
       border-top-color: currentColor;
       animation: paseo-rt-spin 750ms linear infinite;
     }
+    .paseo-rt-scroll {
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+    .paseo-rt-scroll::-webkit-scrollbar {
+      display: none;
+    }
   `;
-  document.head.appendChild(style);
 }
 
 const SVG_X = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
@@ -1301,7 +1316,9 @@ export function createNativeComposerOverlay(actions: {
   let rootEl: MinimalDomElement | null = null;
   let timerEl: MinimalDomElement | null = null;
   let previewEl: MinimalDomElement | null = null;
+  let voiceCenterEl: MinimalDomElement | null = null;
   let voiceCaptionEl: MinimalDomElement | null = null;
+  let lastCaptionItemId: string | null = null;
   let waveCanvasEl: MinimalCanvasElement | null = null;
   let waveCtx: MinimalCanvas2dContext | null = null;
   let waveVariant: "voice" | "dictation" = "voice";
@@ -1408,7 +1425,9 @@ export function createNativeComposerOverlay(actions: {
     }
     timerEl = null;
     previewEl = null;
+    voiceCenterEl = null;
     voiceCaptionEl = null;
+    lastCaptionItemId = null;
     currentMode = "none";
     renderedKey = "";
   };
@@ -1421,6 +1440,7 @@ export function createNativeComposerOverlay(actions: {
         position: "fixed",
         zIndex: "9990",
         boxSizing: "border-box",
+        overflow: "hidden",
         display: "flex",
         flexDirection: "row",
         alignItems: "center",
@@ -1486,7 +1506,8 @@ export function createNativeComposerOverlay(actions: {
     ctx.clearRect(0, 0, waveWidth, waveHeight);
 
     const midY = waveHeight / 2;
-    const maxAmp = waveHeight * 0.43;
+    // Keep max vertical excursion + shadowBlur comfortably inside canvas bounds (zero edge clipping).
+    const maxAmp = waveHeight * 0.25;
 
     if (waveMuted && displayVolume < 0.01) {
       ctx.save();
@@ -1496,17 +1517,17 @@ export function createNativeComposerOverlay(actions: {
       ctx.lineWidth = 2;
       ctx.lineCap = "round";
       ctx.beginPath();
-      ctx.moveTo(10, midY);
-      ctx.lineTo(waveWidth - 10, midY);
+      ctx.moveTo(12, midY);
+      ctx.lineTo(waveWidth - 12, midY);
       ctx.stroke();
       ctx.restore();
       return;
     }
 
-    // Soft dynamic aurora backlight halo that blooms proportionally to voice loudness
+    // Soft dynamic aurora backlight halo strictly contained within canvas height/width.
     if (displayVolume > 0.02) {
       ctx.save();
-      const haloRadius = Math.max(waveWidth * 0.42, 48);
+      const haloRadius = Math.min(waveWidth * 0.42, waveHeight * 0.44);
       const halo = ctx.createRadialGradient(
         waveWidth * 0.5,
         midY,
@@ -1516,11 +1537,11 @@ export function createNativeComposerOverlay(actions: {
         haloRadius,
       );
       if (waveVariant === "voice") {
-        halo.addColorStop(0, `rgba(236, 72, 153, ${(0.06 + displayVolume * 0.24).toFixed(3)})`);
-        halo.addColorStop(0.5, `rgba(56, 189, 248, ${(0.04 + displayVolume * 0.16).toFixed(3)})`);
+        halo.addColorStop(0, `rgba(236, 72, 153, ${(0.05 + displayVolume * 0.18).toFixed(3)})`);
+        halo.addColorStop(0.55, `rgba(56, 189, 248, ${(0.03 + displayVolume * 0.11).toFixed(3)})`);
         halo.addColorStop(1, "rgba(0, 0, 0, 0)");
       } else {
-        halo.addColorStop(0, `rgba(255, 255, 255, ${(0.1 + displayVolume * 0.22).toFixed(3)})`);
+        halo.addColorStop(0, `rgba(255, 255, 255, ${(0.08 + displayVolume * 0.18).toFixed(3)})`);
         halo.addColorStop(1, "rgba(255, 255, 255, 0)");
       }
       ctx.fillStyle = halo;
@@ -1683,12 +1704,16 @@ export function createNativeComposerOverlay(actions: {
     waveHeight = height;
 
     const canvas = document!.createElement("canvas") as MinimalCanvasElement;
+    const featherMask =
+      "radial-gradient(ellipse 90% 82% at 50% 50%, #000 54%, transparent 100%)";
     Object.assign(canvas.style, {
       width: `${width}px`,
       height: `${height}px`,
       display: "block",
       flexShrink: "0",
       transition: "width 180ms ease",
+      maskImage: featherMask,
+      webkitMaskImage: featherMask,
     });
     const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
     if (ctx) {
@@ -1833,7 +1858,7 @@ export function createNativeComposerOverlay(actions: {
           gap: "12px",
         });
 
-        topRow.appendChild(createWaveElement("dictation", 132, 42));
+        topRow.appendChild(createWaveElement("dictation", 140, 50));
 
         timerEl = document!.createElement("span");
         Object.assign(timerEl.style, {
@@ -1846,13 +1871,14 @@ export function createNativeComposerOverlay(actions: {
         center.appendChild(topRow);
 
         previewEl = document!.createElement("div");
+        previewEl.setAttribute("class", "paseo-rt-scroll");
         Object.assign(previewEl.style, {
           maxWidth: "100%",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
+          overflowX: "auto",
+          overflowY: "hidden",
           whiteSpace: "nowrap",
           fontSize: "12px",
-          opacity: "0.88",
+          opacity: "0.9",
           color: colors.accentForeground,
           display: "none",
         });
@@ -1930,6 +1956,15 @@ export function createNativeComposerOverlay(actions: {
         if (snap.dictationPreview) {
           previewEl.textContent = snap.dictationPreview;
           previewEl.style.display = "block";
+          if (previewEl.scrollWidth > previewEl.clientWidth + 2) {
+            previewEl.scrollLeft = previewEl.scrollWidth;
+            const leftFade = "linear-gradient(to right, transparent 0%, #000 10%, #000 100%)";
+            previewEl.style.maskImage = leftFade;
+            previewEl.style.webkitMaskImage = leftFade;
+          } else {
+            previewEl.style.maskImage = "none";
+            previewEl.style.webkitMaskImage = "none";
+          }
         } else {
           previewEl.textContent = "";
           previewEl.style.display = "none";
@@ -1960,46 +1995,55 @@ export function createNativeComposerOverlay(actions: {
         rootEl.innerHTML = "";
         timerEl = null;
         previewEl = null;
+        voiceCenterEl = null;
         voiceCaptionEl = null;
+        lastCaptionItemId = null;
 
         rootEl.style.backgroundColor = colors.surface1;
         rootEl.style.border = `1px solid ${colors.border}`;
         rootEl.style.color = colors.foreground;
 
-        // Center: Colorful 60fps audio-reactive aurora wave + optional single-line live caption
-        const center = document!.createElement("div");
-        Object.assign(center.style, {
+        // Center: Borderless 60fps audio-reactive aurora wave + auto-scrolling live caption
+        voiceCenterEl = document!.createElement("div");
+        Object.assign(voiceCenterEl.style, {
           flex: "1",
           minWidth: "0",
+          height: "100%",
           display: "flex",
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap: "14px",
+          gap: "12px",
         });
 
-        center.appendChild(createWaveElement("voice", 220, 52));
+        voiceCenterEl.appendChild(createWaveElement("voice", 240, 76));
 
         voiceCaptionEl = document!.createElement("div");
+        voiceCaptionEl.setAttribute("class", "paseo-rt-scroll");
         Object.assign(voiceCaptionEl.style, {
+          flex: "1",
           minWidth: "0",
-          maxWidth: "74%",
+          maxHeight: "60px",
+          overflowY: "auto",
+          overflowX: "hidden",
           fontSize: "13px",
+          lineHeight: "1.48",
           color: colors.foregroundMuted,
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
+          whiteSpace: "pre-wrap",
+          wordBreak: "break-word",
+          padding: "3px 6px 3px 0",
+          scrollBehavior: "smooth",
           cursor: "pointer",
           display: "none",
         });
-        voiceCaptionEl.title = "Open Realtime Voice Console";
+        voiceCaptionEl.title = "Scroll to read · Click to open Realtime Voice Console";
         voiceCaptionEl.addEventListener("click", (ev) => {
           ev.stopPropagation();
           actions.onOpenConsole();
         });
-        center.appendChild(voiceCaptionEl);
+        voiceCenterEl.appendChild(voiceCaptionEl);
 
-        rootEl.appendChild(center);
+        rootEl.appendChild(voiceCenterEl);
 
         // Right: Expand console (subtle) + Mute (44x44) + Stop (44x44 red square)
         const right = document!.createElement("div");
@@ -2056,6 +2100,7 @@ export function createNativeComposerOverlay(actions: {
 
       if (voiceCaptionEl) {
         const latest = snap.transcript[snap.transcript.length - 1];
+        const itemId = latest ? `${latest.role}:${latest.itemId}` : null;
         const lineText =
           snap.callStatus === "connecting"
             ? "Connecting..."
@@ -2063,13 +2108,34 @@ export function createNativeComposerOverlay(actions: {
               ? `Running ${snap.activeTool}...`
               : latest?.text ?? "";
         if (lineText) {
+          const isNewItem = itemId !== lastCaptionItemId;
+          lastCaptionItemId = itemId;
+          const nearBottom =
+            voiceCaptionEl.scrollHeight - voiceCaptionEl.scrollTop - voiceCaptionEl.clientHeight < 28;
           voiceCaptionEl.textContent = lineText;
           voiceCaptionEl.style.display = "block";
-          setWaveSize(164, 52);
+          if (voiceCenterEl) voiceCenterEl.style.justifyContent = "flex-start";
+          setWaveSize(184, 76);
+
+          const overflowing = voiceCaptionEl.scrollHeight > voiceCaptionEl.clientHeight + 2;
+          if (overflowing) {
+            const topFade = "linear-gradient(to bottom, transparent 0%, #000 22%, #000 100%)";
+            voiceCaptionEl.style.maskImage = topFade;
+            voiceCaptionEl.style.webkitMaskImage = topFade;
+            if (isNewItem || nearBottom) {
+              voiceCaptionEl.scrollTop = voiceCaptionEl.scrollHeight;
+            }
+          } else {
+            voiceCaptionEl.style.maskImage = "none";
+            voiceCaptionEl.style.webkitMaskImage = "none";
+            voiceCaptionEl.scrollTop = 0;
+          }
         } else {
+          lastCaptionItemId = null;
           voiceCaptionEl.textContent = "";
           voiceCaptionEl.style.display = "none";
-          setWaveSize(240, 52);
+          if (voiceCenterEl) voiceCenterEl.style.justifyContent = "center";
+          setWaveSize(260, 76);
         }
       }
 
