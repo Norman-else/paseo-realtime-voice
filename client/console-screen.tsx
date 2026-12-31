@@ -60,12 +60,20 @@ function AgentFocusChip({
 export function createVoiceConsoleScreen(
   controller: VoiceController,
   openSettings: (id: string) => void,
+  onConsoleVisibilityChange?: (visible: boolean) => void,
 ) {
   return function VoiceConsoleScreen({ theme, host, layout }: PluginScreenProps) {
     const snap = useVoiceSnapshot(controller);
     const settings = useSettings(realtimeSettings);
     const agentRefs = useAgents();
     const [typedInput, setTypedInput] = useState("");
+
+    useEffect(() => {
+      onConsoleVisibilityChange?.(true);
+      return () => {
+        onConsoleVisibilityChange?.(false);
+      };
+    }, []);
 
     const settingsRevision = settings.status === "ready" ? settings.revision : null;
     useEffect(() => {

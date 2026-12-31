@@ -274,7 +274,7 @@ describe("VoiceController", () => {
     await controller.dispose();
   });
 
-  test("syncSettings with unchanged values while idle does not emit spurious store updates", () => {
+  test("syncSettings with unchanged values while idle does not emit spurious store updates, but toggling native takeover does", () => {
     const fake = createFakeDriver();
     const controller = new VoiceController({
       hostId: "host_mac",
@@ -292,9 +292,25 @@ describe("VoiceController", () => {
     controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS });
     controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS });
     assert.equal(notifications, 0, "unchanged settings must not trigger re-renders");
+    assert.equal(controller.getSnapshot().nativeTakeoverActive, false);
+
+    controller.syncSettings({
+      ...DEFAULT_REALTIME_SETTINGS,
+      takeoverNativeVoiceMode: true,
+    });
+    assert.equal(notifications, 1, "enabling native takeover must notify subscribers");
+    assert.equal(controller.getSnapshot().nativeTakeoverActive, true);
+
+    controller.syncSettings({
+      ...DEFAULT_REALTIME_SETTINGS,
+      takeoverNativeVoiceMode: false,
+      takeoverNativeDictation: false,
+    });
+    assert.equal(notifications, 2, "disabling native takeover must notify subscribers");
+    assert.equal(controller.getSnapshot().nativeTakeoverActive, false);
   });
 
-  test("WS stopDictation waits for completed transcript arriving >350ms after commit", async () => {
+  test("WS acceptDictation waits for completed transcript arriving >350ms after commit and inserts on accept", async () => {
     const fake = createFakeDriver();
     let dictPush: ((ev: any) => void) | null = null;
     const inserted: string[] = [];
@@ -319,6 +335,8 @@ describe("VoiceController", () => {
       getFocusedComposer: () => ({
         prompt: "",
         insertText: (text: string) => inserted.push(text),
+        setPrompt: () => {},
+        focus: async () => {},
       }),
     });
 
@@ -327,8 +345,98 @@ describe("VoiceController", () => {
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(controller.getSnapshot().dictationStatus, "listening");
 
-    await controller.stopDictation();
+    await controller.acceptDictation({ send: false });
     assert.deepEqual(inserted, ["remote vps phrase"]);
+    await controller.dispose();
+  });
+
+  test("cancelDictation discards accumulated transcript without touching composer", async () => {
+    const fake = createFakeDriver();
+    let dictPush: ((ev: any) => void) | null = null;
+    const inserted: string[] = [];
+
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: (async () => ({ ok: true })) as any,
+      subscribe: (_contract, _input, onEvent) => {
+        dictPush = onEvent as any;
+        setTimeout(() => dictPush?.({ type: "ready" }), 5);
+        return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} });
+      },
+      getFocusedComposer: () => ({
+        prompt: "keep me",
+        insertText: (text: string) => inserted.push(text),
+        setPrompt: () => {},
+        focus: async () => {},
+      }),
+    });
+
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS, transport: "websocket" });
+    await controller.startDictation();
+    await new Promise((r) => setTimeout(r, 15));
+    const pushDictEvent = (ev: any) => {
+      dictPush?.(ev);
+    };
+    pushDictEvent({ type: "completed", itemId: "seg1", text: "discard this" });
+    assert.equal(inserted.length, 0, "must buffer until accept instead of inserting immediately");
+    assert.match(controller.getSnapshot().dictationPreview, /discard this/);
+
+    await controller.cancelDictation();
+    assert.equal(inserted.length, 0, "cancel must not insert buffered dictation");
+    assert.equal(controller.getSnapshot().dictationStatus, "idle");
+    await controller.dispose();
+  });
+
+  test("acceptDictation({ send: true }) combines draft + dictation, clears composer, and sends to focused agent", async () => {
+    const fake = createFakeDriver();
+    let dictPush: ((ev: any) => void) | null = null;
+    let promptText = "Prefix:";
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+
+    const controller = new VoiceController({
+      hostId: "host_mac",
+      driver: fake.driver,
+      coordinator: new AudioCoordinator(),
+      rpc: (async (contract: any, input: any) => {
+        if (input?.command?.action === "commit") {
+          setTimeout(() => {
+            dictPush?.({ type: "completed", itemId: "d2", text: "ship the fix" });
+          }, 20);
+        }
+        if (contract?.name === "voice.send_composer_prompt") {
+          sentPrompts.push(input);
+        }
+        return { ok: true };
+      }) as any,
+      subscribe: (_contract, _input, onEvent) => {
+        dictPush = onEvent as any;
+        setTimeout(() => dictPush?.({ type: "ready" }), 5);
+        return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} });
+      },
+      getFocusedComposer: () => ({
+        get prompt() {
+          return promptText;
+        },
+        insertText: (text: string) => {
+          promptText += text;
+        },
+        setPrompt: (text: string) => {
+          promptText = text;
+        },
+        focus: async () => {},
+      }),
+    });
+
+    controller.registerVisibleAgentTab("ag_42", "ws_1", "Main Agent");
+    controller.syncSettings({ ...DEFAULT_REALTIME_SETTINGS, transport: "websocket" });
+    await controller.startDictation();
+    await new Promise((r) => setTimeout(r, 15));
+
+    await controller.acceptDictation({ send: true });
+    assert.equal(promptText, "");
+    assert.deepEqual(sentPrompts, [{ agentId: "ag_42", prompt: "Prefix: ship the fix" }]);
     await controller.dispose();
   });
 });

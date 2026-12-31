@@ -11,6 +11,7 @@ import {
 } from "./shared/settings";
 import {
   executeToolRpc,
+  sendComposerPromptRpc,
   watchEventsSub,
   webrtcConnectRpc,
   webrtcDictationConnectRpc,
@@ -147,6 +148,13 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(wsControlRpc, async ({ sessionId, command }) => {
     return { ok: await wsManager.control(sessionId, command) };
+  });
+
+  server.handle(sendComposerPromptRpc, async ({ agentId, prompt }, context) => {
+    const trimmed = prompt.trim();
+    if (!trimmed) return { ok: false };
+    await context.paseo.agents.ref(agentId).send(trimmed);
+    return { ok: true };
   });
 
   return async () => {

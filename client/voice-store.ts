@@ -8,6 +8,7 @@ import {
 } from "../shared/settings";
 import {
   executeToolRpc,
+  sendComposerPromptRpc,
   watchEventsSub,
   webrtcConnectRpc,
   webrtcDictationConnectRpc,
@@ -35,6 +36,7 @@ export interface TranscriptEntry {
 export interface VoiceStoreSnapshot {
   callStatus: VoiceCallStatus;
   dictationStatus: DictationStatus;
+  dictationStartedAt: number | null;
   dictationPreview: string;
   transport: "webrtc" | "websocket";
   muted: boolean;
@@ -47,6 +49,7 @@ export interface VoiceStoreSnapshot {
   lastNotice: string | null;
   error: string | null;
   isWebSupported: boolean;
+  nativeTakeoverActive: boolean;
 }
 
 export interface ActiveVoiceDriverHandle {
@@ -89,6 +92,7 @@ export interface VoiceRuntimeDriver {
       done: boolean;
     }) => void;
     onToolActivity: (toolName: string | null) => void;
+    onVolume?: (volume: number) => void;
     onError: (message: string) => void;
     onClosed: (reason?: string) => void;
   }): Promise<ActiveVoiceDriverHandle>;
@@ -97,6 +101,7 @@ export interface VoiceRuntimeDriver {
     onReady: () => void;
     onDelta: (itemId: string, delta: string) => void;
     onCompleted: (itemId: string, text: string) => void;
+    onVolume?: (volume: number) => void;
     onError: (message: string) => void;
     onClosed: (reason?: string) => void;
   }): Promise<ActiveDictationDriverHandle>;
@@ -104,6 +109,7 @@ export interface VoiceRuntimeDriver {
     mode: "voice" | "dictation";
     shouldSuppressUplink: () => boolean;
     onAudioChunkBase64: (audioBase64: string) => void;
+    onVolume?: (volume: number) => void;
     onError: (message: string) => void;
   }): Promise<WsAudioBridgeHandle>;
 }
@@ -111,6 +117,8 @@ export interface VoiceRuntimeDriver {
 export interface ComposerWriter {
   readonly prompt: string;
   insertText(text: string): void;
+  setPrompt?(text: string): void;
+  focus?(): Promise<void>;
 }
 
 export type RpcInvoker = PluginClientContext["rpc"];
@@ -135,6 +143,7 @@ function formatWebRtcAnnouncement(event: VoiceAgentEvent): string {
 
 export class VoiceController {
   private readonly listeners = new Set<() => void>();
+  private readonly volumeListeners = new Set<(volume: number) => void>();
   private settings: RealtimeSettingsValues = DEFAULT_REALTIME_SETTINGS;
   private snapshot: VoiceStoreSnapshot;
   private readonly trackedAgentIds = new Set<string>();
@@ -154,6 +163,9 @@ export class VoiceController {
   private callAttemptId = 0;
   private dictationAttemptId = 0;
   private resolveDictationCommit: (() => void) | null = null;
+  private dictationSegments: string[] = [];
+  private dictationLiveDelta = "";
+  private dictationTargetAgentId: string | null = null;
 
   constructor(
     private readonly deps: {
@@ -169,6 +181,7 @@ export class VoiceController {
     this.snapshot = {
       callStatus: "idle",
       dictationStatus: "idle",
+      dictationStartedAt: null,
       dictationPreview: "",
       transport: this.settings.transport,
       muted: false,
@@ -181,6 +194,8 @@ export class VoiceController {
       lastNotice: null,
       error: null,
       isWebSupported: deps.driver.isSupported(),
+      nativeTakeoverActive:
+        this.settings.takeoverNativeVoiceMode || this.settings.takeoverNativeDictation,
     };
   }
 
@@ -192,6 +207,24 @@ export class VoiceController {
       this.listeners.delete(listener);
     };
   };
+
+  subscribeVolume = (listener: (volume: number) => void): (() => void) => {
+    this.volumeListeners.add(listener);
+    return () => {
+      this.volumeListeners.delete(listener);
+    };
+  };
+
+  private emitVolume(volume: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0));
+    for (const listener of this.volumeListeners) {
+      try {
+        listener(clamped);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
 
   private update(patch: Partial<VoiceStoreSnapshot>) {
     this.snapshot = { ...this.snapshot, ...patch };
@@ -225,17 +258,23 @@ export class VoiceController {
 
   syncSettings(next: RealtimeSettingsValues) {
     this.settings = next;
+    const nativeTakeoverActive = next.takeoverNativeVoiceMode || next.takeoverNativeDictation;
     if (this.snapshot.callStatus === "idle") {
       if (
         this.snapshot.transport !== next.transport ||
-        this.snapshot.focusMode !== next.defaultFocusMode
+        this.snapshot.focusMode !== next.defaultFocusMode ||
+        this.snapshot.nativeTakeoverActive !== nativeTakeoverActive
       ) {
         this.update({
           transport: next.transport,
           focusMode: next.defaultFocusMode,
+          nativeTakeoverActive,
         });
       }
     } else {
+      if (this.snapshot.nativeTakeoverActive !== nativeTakeoverActive) {
+        this.update({ nativeTakeoverActive });
+      }
       this.resetIdleTimer();
     }
   }
@@ -493,6 +532,9 @@ export class VoiceController {
             this.update({ activeTool: toolName });
             this.resetIdleTimer();
           },
+          onVolume: (v) => {
+            if (!isStale()) this.emitVolume(v);
+          },
           onError: (message) => {
             if (isStale()) return;
             this.update({ error: message });
@@ -519,6 +561,9 @@ export class VoiceController {
           onAudioChunkBase64: (audioBase64) => {
             if (isStale() || this.activeWsSessionId !== sessionId) return;
             void this.deps.rpc(wsSendAudioRpc, { sessionId, audioBase64 }).catch(() => {});
+          },
+          onVolume: (v) => {
+            if (!isStale()) this.emitVolume(v);
           },
           onError: (message) => {
             if (isStale()) return;
@@ -815,20 +860,72 @@ export class VoiceController {
     this.resetIdleTimer();
   }
 
-  private insertDictatedText(text: string) {
+  private joinDictationText(parts: readonly string[], liveDelta: string): string {
+    const pieces = [...parts.map((p) => p.trim()).filter(Boolean)];
+    const tail = liveDelta.trim();
+    if (tail) pieces.push(tail);
+    let result = "";
+    for (const piece of pieces) {
+      if (!result) {
+        result = piece;
+      } else {
+        const lastChar = result[result.length - 1];
+        const firstChar = piece[0];
+        const needsSpace = /[A-Za-z0-9]/.test(lastChar) && /[A-Za-z0-9]/.test(firstChar);
+        result += needsSpace ? ` ${piece}` : piece;
+      }
+    }
+    return result;
+  }
+
+  private refreshDictationPreview() {
+    const preview = this.joinDictationText(this.dictationSegments, this.dictationLiveDelta);
+    this.update({ dictationPreview: preview.slice(-240) });
+  }
+
+  private joinPromptWithDictation(existingPrompt: string, dictated: string): string {
+    if (!existingPrompt) return dictated;
+    if (/\s$/.test(existingPrompt)) return `${existingPrompt}${dictated}`;
+    const lastChar = existingPrompt[existingPrompt.length - 1];
+    const firstChar = dictated[0];
+    const isCjkBoth =
+      /[\u4e00-\u9fff\u3040-\u30ff]/.test(lastChar) &&
+      /[\u4e00-\u9fff\u3040-\u30ff]/.test(firstChar);
+    return isCjkBoth ? `${existingPrompt}${dictated}` : `${existingPrompt} ${dictated}`;
+  }
+
+  private async deliverDictatedText(text: string, send: boolean): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
     const composer = this.deps.getFocusedComposer();
+
+    if (send && this.dictationTargetAgentId) {
+      const combined = this.joinPromptWithDictation(composer?.prompt ?? "", trimmed);
+      try {
+        await this.deps.rpc(sendComposerPromptRpc, {
+          agentId: this.dictationTargetAgentId,
+          prompt: combined,
+        });
+        composer?.setPrompt?.("");
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.update({ error: `Failed to send message: ${message}` });
+      }
+    }
+
     if (!composer) {
       this.update({ lastNotice: `Dictated: ${trimmed}` });
       return;
     }
-    const needsLeadingSpace =
-      composer.prompt.length > 0 && !/\s$/.test(composer.prompt);
-    composer.insertText(needsLeadingSpace ? ` ${trimmed}` : trimmed);
+    const existing = composer.prompt;
+    const joined = this.joinPromptWithDictation(existing, trimmed);
+    const toInsert = joined.slice(existing.length);
+    composer.insertText(toInsert);
+    await composer.focus?.().catch(() => {});
   }
 
-  async startDictation(): Promise<void> {
+  async startDictation(opts?: { agentId?: string }): Promise<void> {
     if (this.disposed) return;
     if (!this.deps.driver.isSupported()) {
       this.update({
@@ -846,8 +943,12 @@ export class VoiceController {
     }
 
     const attempt = ++this.dictationAttemptId;
+    this.dictationSegments = [];
+    this.dictationLiveDelta = "";
+    this.dictationTargetAgentId = opts?.agentId ?? this.getLatestTabTarget().agentId ?? null;
     this.update({
       dictationStatus: "connecting",
+      dictationStartedAt: null,
       dictationPreview: "",
       error: null,
     });
@@ -860,11 +961,11 @@ export class VoiceController {
 
     const releaseOwner = await this.deps.coordinator.claim(this.deps.hostId, {
       stop: async () => {
-        await this.stopDictation();
+        await this.cancelDictation();
       },
       toggleMute: () => {},
       toggleCall: async () => {
-        await this.stopDictation();
+        await this.cancelDictation();
       },
     });
     if (isStale()) {
@@ -880,18 +981,22 @@ export class VoiceController {
             this.deps.rpc(webrtcDictationConnectRpc, { sdpOffer }),
           onReady: () => {
             if (isStale()) return;
-            this.update({ dictationStatus: "listening" });
+            this.update({ dictationStatus: "listening", dictationStartedAt: Date.now() });
           },
           onDelta: (_itemId, delta) => {
             if (isStale()) return;
-            this.update({
-              dictationPreview: `${this.snapshot.dictationPreview}${delta}`.slice(-240),
-            });
+            this.dictationLiveDelta += delta;
+            this.refreshDictationPreview();
           },
           onCompleted: (_itemId, text) => {
             if (this.disposed) return;
-            this.insertDictatedText(text);
-            this.update({ dictationPreview: "" });
+            const trimmed = text.trim();
+            if (trimmed) this.dictationSegments.push(trimmed);
+            this.dictationLiveDelta = "";
+            this.refreshDictationPreview();
+          },
+          onVolume: (v) => {
+            if (!isStale()) this.emitVolume(v);
           },
           onError: (message) => {
             if (isStale()) return;
@@ -899,7 +1004,7 @@ export class VoiceController {
           },
           onClosed: () => {
             if (isStale()) return;
-            void this.stopDictation();
+            void this.cancelDictation();
           },
         });
         if (isStale()) {
@@ -918,6 +1023,9 @@ export class VoiceController {
             if (isStale() || this.activeWsSessionId !== sessionId) return;
             void this.deps.rpc(wsSendAudioRpc, { sessionId, audioBase64 }).catch(() => {});
           },
+          onVolume: (v) => {
+            if (!isStale()) this.emitVolume(v);
+          },
           onError: (message) => {
             if (isStale()) return;
             this.update({ dictationStatus: "error", error: message });
@@ -934,17 +1042,20 @@ export class VoiceController {
           { sessionId },
           (event) => {
             if (event.type === "ready") {
-              if (!isStale()) this.update({ dictationStatus: "listening" });
+              if (!isStale()) {
+                this.update({ dictationStatus: "listening", dictationStartedAt: Date.now() });
+              }
             } else if (event.type === "delta") {
               if (!isStale()) {
-                this.update({
-                  dictationPreview: `${this.snapshot.dictationPreview}${event.delta}`.slice(-240),
-                });
+                this.dictationLiveDelta += event.delta;
+                this.refreshDictationPreview();
               }
             } else if (event.type === "completed") {
               if (!this.disposed) {
-                this.insertDictatedText(event.text);
-                this.update({ dictationPreview: "" });
+                const trimmed = event.text.trim();
+                if (trimmed) this.dictationSegments.push(trimmed);
+                this.dictationLiveDelta = "";
+                this.refreshDictationPreview();
               }
               this.resolveDictationCommit?.();
               this.resolveDictationCommit = null;
@@ -955,14 +1066,14 @@ export class VoiceController {
             } else if (event.type === "closed") {
               this.resolveDictationCommit?.();
               this.resolveDictationCommit = null;
-              if (!isStale()) void this.stopDictation();
+              if (!isStale()) void this.cancelDictation();
             }
           },
           {
             onClosed: () => {
               this.resolveDictationCommit?.();
               this.resolveDictationCommit = null;
-              if (!isStale()) void this.stopDictation();
+              if (!isStale()) void this.cancelDictation();
             },
           },
         );
@@ -980,12 +1091,41 @@ export class VoiceController {
     } catch (error) {
       if (isStale()) return;
       const message = error instanceof Error ? error.message : String(error);
-      await this.stopDictation();
+      await this.cancelDictation();
       this.update({ dictationStatus: "error", error: message });
     }
   }
 
-  async stopDictation(): Promise<void> {
+  async cancelDictation(): Promise<void> {
+    this.dictationAttemptId += 1;
+    this.resolveDictationCommit?.();
+    this.resolveDictationCommit = null;
+    this.dictationSegments = [];
+    this.dictationLiveDelta = "";
+    this.emitVolume(0);
+
+    if (this.activeDictationDriver) {
+      const driver = this.activeDictationDriver;
+      this.activeDictationDriver = null;
+      await driver.close().catch(() => {});
+    }
+    if (this.activeWsSessionId && this.activeWsSessionId.startsWith("ws_dict")) {
+      await this.teardownCallResources();
+    }
+    if (this.releaseAudioOwner && this.snapshot.callStatus === "idle") {
+      const release = this.releaseAudioOwner;
+      this.releaseAudioOwner = null;
+      release();
+    }
+
+    this.update({
+      dictationStatus: "idle",
+      dictationStartedAt: null,
+      dictationPreview: "",
+    });
+  }
+
+  async acceptDictation(opts: { send?: boolean } = {}): Promise<void> {
     this.dictationAttemptId += 1;
     if (
       this.snapshot.dictationStatus === "idle" &&
@@ -1028,6 +1168,11 @@ export class VoiceController {
       await this.teardownCallResources();
     }
 
+    const finalText = this.joinDictationText(this.dictationSegments, this.dictationLiveDelta);
+    this.dictationSegments = [];
+    this.dictationLiveDelta = "";
+    this.emitVolume(0);
+
     if (this.releaseAudioOwner && this.snapshot.callStatus === "idle") {
       const release = this.releaseAudioOwner;
       this.releaseAudioOwner = null;
@@ -1036,16 +1181,33 @@ export class VoiceController {
 
     this.update({
       dictationStatus: "idle",
+      dictationStartedAt: null,
       dictationPreview: "",
     });
+
+    if (finalText) {
+      await this.deliverDictatedText(finalText, Boolean(opts.send));
+    }
   }
 
-  async toggleDictation(): Promise<void> {
+  async stopDictation(): Promise<void> {
+    await this.acceptDictation({ send: false });
+  }
+
+  async toggleDictation(opts?: { agentId?: string }): Promise<void> {
     if (this.snapshot.dictationStatus === "listening" || this.snapshot.dictationStatus === "connecting") {
-      await this.stopDictation();
+      await this.acceptDictation({ send: false });
     } else {
-      await this.startDictation();
+      await this.startDictation(opts);
     }
+  }
+
+  clearError(): void {
+    this.update({
+      error: null,
+      ...(this.snapshot.callStatus === "error" ? { callStatus: "idle" } : {}),
+      ...(this.snapshot.dictationStatus === "error" ? { dictationStatus: "idle" } : {}),
+    });
   }
 
   clearTranscript(): void {
@@ -1054,8 +1216,9 @@ export class VoiceController {
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    await this.stopDictation();
+    await this.cancelDictation();
     await this.stopCall();
     this.listeners.clear();
+    this.volumeListeners.clear();
   }
 }

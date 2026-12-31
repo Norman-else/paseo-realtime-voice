@@ -21,6 +21,7 @@ import { createVoicePopover, useVoiceSnapshot } from "./client/popover";
 import { createSettingsScreen } from "./client/settings-screen";
 import { VoiceController } from "./client/voice-store";
 import {
+  createNativeComposerOverlay,
   createWebVoiceRuntimeDriver,
   installNativeButtonTakeover,
 } from "./client/web";
@@ -36,6 +37,24 @@ export default function contribute(client: PluginClientContext) {
     rpc: client.rpc,
     subscribe: client.subscribe,
     getFocusedComposer: () => client.composers({ focused: true })[0] ?? null,
+  });
+
+  const nativeOverlay = createNativeComposerOverlay({
+    onCancelDictation: () => void controller.cancelDictation(),
+    onAcceptDictation: (send) => void controller.acceptDictation({ send }),
+    onToggleMute: () => controller.toggleMute(),
+    onStopCall: () => void controller.stopCall(),
+    onInterrupt: () => controller.interrupt(),
+    onOpenConsole: () => client.openScreen({ screenId: "console" }),
+    onOpenSettings: () => client.openSettings("settings"),
+    onDismissError: () => controller.clearError(),
+  });
+
+  const stopOverlaySnap = controller.subscribe(() => {
+    nativeOverlay.render(controller.getSnapshot());
+  });
+  const stopOverlayVol = controller.subscribeVolume((volume) => {
+    nativeOverlay.setVolume(volume);
   });
 
   // Hydrate persisted host settings immediately so native button takeover works right at startup.
@@ -60,7 +79,8 @@ export default function contribute(client: PluginClientContext) {
       };
     },
     hasFocusedHostComposer: () => client.composers({ focused: true }).length > 0,
-    onVoiceModePress: () => {
+    onVoiceModePress: (composerAnchorEl) => {
+      nativeOverlay.setAnchor(composerAnchorEl);
       const target = controller.getLatestTabTarget();
       void controller.toggleCall({
         focusedAgentId: target.agentId,
@@ -68,22 +88,29 @@ export default function contribute(client: PluginClientContext) {
         workspaceId: target.workspaceId,
       });
     },
-    onDictationPress: () => {
+    onDictationPress: (composerAnchorEl) => {
+      nativeOverlay.setAnchor(composerAnchorEl);
       const snap = controller.getSnapshot();
       const cfg = controller.getSettings();
       if (snap.callStatus === "connected") {
         controller.toggleMute();
       } else if (cfg.takeoverNativeDictation) {
-        void controller.toggleDictation();
+        const target = controller.getLatestTabTarget();
+        void controller.toggleDictation({ agentId: target.agentId });
       }
     },
   });
 
   const PopoverContent = createVoicePopover(controller, (id) => client.openSettings(id));
-  const ConsoleScreen = createVoiceConsoleScreen(controller, (id) => client.openSettings(id));
+  const ConsoleScreen = createVoiceConsoleScreen(
+    controller,
+    (id) => client.openSettings(id),
+    (visible) => nativeOverlay.setSuppressed(visible),
+  );
   const SettingsScreen = createSettingsScreen(controller);
 
   function RealtimeComposerPill({
+    theme,
     workspaceId,
     agentId,
     openPopover,
@@ -92,7 +119,20 @@ export default function contribute(client: PluginClientContext) {
     const agentTitle = useAgent(agentId, (a) => a.title ?? a.id);
 
     useEffect(() => {
-      return controller.registerVisibleAgentTab(agentId, workspaceId, agentTitle ?? undefined);
+      nativeOverlay.setTheme(theme.colors);
+    }, [theme.colors]);
+
+    useEffect(() => {
+      const unregister = controller.registerVisibleAgentTab(
+        agentId,
+        workspaceId,
+        agentTitle ?? undefined,
+      );
+      const timer = setTimeout(() => nativeOverlay.reposition(), 0);
+      return () => {
+        clearTimeout(timer);
+        unregister();
+      };
     }, [agentId, workspaceId, agentTitle]);
 
     const isCallLive = snap.callStatus === "connected" || snap.callStatus === "connecting";
@@ -100,6 +140,13 @@ export default function contribute(client: PluginClientContext) {
       snap.dictationStatus === "listening" ||
       snap.dictationStatus === "connecting" ||
       snap.dictationStatus === "committing";
+
+    // When native composer button takeover is enabled, keep Paseo's native composer bar clean
+    // without an extra floating pill above the composer (the native buttons + in-place overlay
+    // handle everything directly, and the sidebar footer icon remains available anytime).
+    if (snap.nativeTakeoverActive) {
+      return null;
+    }
 
     const label = isCallLive
       ? snap.callStatus === "connecting"
@@ -129,8 +176,11 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  function RealtimeSidebarFooter({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  function RealtimeSidebarFooter({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
     const snap = useVoiceSnapshot(controller);
+    useEffect(() => {
+      nativeOverlay.setTheme(theme.colors);
+    }, [theme.colors]);
     const isLive = snap.callStatus === "connected" || snap.callStatus === "connecting";
     const isDictating = snap.dictationStatus === "listening" || snap.dictationStatus === "connecting";
     return (
@@ -153,8 +203,11 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  function RealtimeSidebarRowFallback({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  function RealtimeSidebarRowFallback({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
     const snap = useVoiceSnapshot(controller);
+    useEffect(() => {
+      nativeOverlay.setTheme(theme.colors);
+    }, [theme.colors]);
     const isLive = snap.callStatus === "connected" || snap.callStatus === "connecting";
     return (
       <SidebarRow
@@ -281,6 +334,9 @@ export default function contribute(client: PluginClientContext) {
 
   return async () => {
     stopTakeover();
+    stopOverlaySnap();
+    stopOverlayVol();
+    nativeOverlay.destroy();
     for (const remove of removers.reverse()) {
       try {
         remove();

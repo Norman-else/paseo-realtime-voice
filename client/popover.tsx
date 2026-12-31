@@ -248,6 +248,7 @@ export function createVoicePopover(
               <Pressable
                 accessibilityRole="button"
                 onPress={() => {
+                  if (!isCallLive) close();
                   void controller.toggleCall({
                     focusedAgentId: agentId,
                     focusedAgentTitle: tabAgentTitle ?? agentId,
@@ -283,15 +284,33 @@ export function createVoicePopover(
                   ) : null}
                 </>
               ) : (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => void controller.toggleDictation()}
-                  style={styles.secondaryBtn}
-                >
-                  <Text style={styles.secondaryBtnText}>
-                    {isDictating ? "Stop Dictation" : "Dictate"}
-                  </Text>
-                </Pressable>
+                <>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      if (isDictating) {
+                        void controller.acceptDictation({ send: false });
+                      } else {
+                        close();
+                        void controller.startDictation({ agentId });
+                      }
+                    }}
+                    style={styles.secondaryBtn}
+                  >
+                    <Text style={styles.secondaryBtnText}>
+                      {isDictating ? "Insert Dictation" : "Dictate"}
+                    </Text>
+                  </Pressable>
+                  {isDictating ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => void controller.cancelDictation()}
+                      style={styles.secondaryBtn}
+                    >
+                      <Text style={styles.secondaryBtnText}>Cancel</Text>
+                    </Pressable>
+                  ) : null}
+                </>
               )}
             </View>
           )}

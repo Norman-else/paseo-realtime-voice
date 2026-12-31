@@ -205,3 +205,15 @@ export const wsControlRpc = defineRpc({
     ok: z.boolean(),
   }),
 });
+
+export const sendComposerPromptRpc = defineRpc({
+  name: "voice.send_composer_prompt",
+  permissions: ["workspace.write"],
+  input: z.object({
+    agentId: z.string().min(1),
+    prompt: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});

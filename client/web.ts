@@ -1,3 +1,4 @@
+import type { PluginTheme } from "@getpaseo/plugin";
 import { Platform } from "react-native";
 import { classifyNativeButtonLabel } from "../shared/native-labels";
 import { decodePcm16Base64, downsampleFloat32ToInt16, encodePcm16Base64 } from "./pcm";
@@ -5,6 +6,7 @@ import type {
   ActiveDictationDriverHandle,
   ActiveVoiceDriverHandle,
   VoiceRuntimeDriver,
+  VoiceStoreSnapshot,
   WsAudioBridgeHandle,
 } from "./voice-store";
 
@@ -43,22 +45,47 @@ interface MinimalPeerConnection {
   addIceCandidate(candidate: unknown): Promise<void>;
   close(): void;
 }
-interface MinimalAudioElement {
+interface MinimalDomRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  bottom: number;
+  right: number;
+}
+interface MinimalDomElement {
+  isConnected?: boolean;
+  parentElement: MinimalDomElement | null;
+  style: Record<string, string>;
+  textContent: string | null;
+  innerHTML: string;
+  id: string;
+  title: string;
+  disabled?: boolean;
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  closest(selector: string): MinimalDomElement | null;
+  querySelector(selector: string): MinimalDomElement | null;
+  querySelectorAll(selector: string): readonly MinimalDomElement[];
+  getBoundingClientRect(): MinimalDomRect;
+  appendChild(child: MinimalDomElement): MinimalDomElement;
+  remove(): void;
+  addEventListener(type: string, listener: (ev: MinimalDomEvent) => void, options?: { capture?: boolean }): void;
+  removeEventListener(type: string, listener: (ev: MinimalDomEvent) => void, options?: { capture?: boolean }): void;
+}
+interface MinimalAudioElement extends MinimalDomElement {
   autoplay: boolean;
   srcObject: MinimalMediaStream | null;
   play(): Promise<void>;
   pause(): void;
-  remove(): void;
-  style: { display: string };
-}
-interface MinimalDomElement {
-  getAttribute(name: string): string | null;
-  closest(selector: string): MinimalDomElement | null;
 }
 interface MinimalDomEvent {
   target: unknown;
   key?: string;
+  shiftKey?: boolean;
+  repeat?: boolean;
   preventDefault(): void;
+  stopPropagation(): void;
   stopImmediatePropagation(): void;
 }
 
@@ -71,8 +98,11 @@ declare const navigator:
   | undefined;
 declare const document:
   | {
-      body?: { appendChild(el: unknown): void };
-      createElement(tag: string): MinimalAudioElement;
+      head?: MinimalDomElement;
+      body?: MinimalDomElement;
+      createElement(tag: string): MinimalDomElement;
+      getElementById(id: string): MinimalDomElement | null;
+      querySelectorAll(selector: string): readonly MinimalDomElement[];
       addEventListener(
         type: string,
         listener: (ev: MinimalDomEvent) => void,
@@ -84,6 +114,18 @@ declare const document:
         options?: { capture?: boolean },
       ): void;
     }
+  | undefined;
+declare const window:
+  | {
+      innerWidth: number;
+      innerHeight: number;
+      getComputedStyle?(el: MinimalDomElement): Record<string, string>;
+      addEventListener(type: string, listener: () => void, options?: { capture?: boolean }): void;
+      removeEventListener(type: string, listener: () => void, options?: { capture?: boolean }): void;
+    }
+  | undefined;
+declare const ResizeObserver:
+  | (new (cb: () => void) => { observe(el: MinimalDomElement): void; disconnect(): void })
   | undefined;
 declare const RTCPeerConnection: (new (config?: Record<string, unknown>) => MinimalPeerConnection) | undefined;
 declare const AudioContext: (new (opts?: { sampleRate?: number }) => any) | undefined;
@@ -134,7 +176,7 @@ async function waitForIceGathering(pc: MinimalPeerConnection, timeoutMs = 2000):
 
 function attachHiddenAudioElement(stream: MinimalMediaStream): MinimalAudioElement | null {
   if (typeof document === "undefined" || !document) return null;
-  const el = document.createElement("audio");
+  const el = document.createElement("audio") as MinimalAudioElement;
   el.autoplay = true;
   el.style.display = "none";
   el.srcObject = stream;
@@ -152,6 +194,88 @@ function stopMediaStream(stream: MinimalMediaStream | null) {
       // ignore
     }
   }
+}
+
+function createStreamVolumeMonitor(
+  onVolume: ((volume: number) => void) | undefined,
+): {
+  addStream(stream: MinimalMediaStream): void;
+  close(): void;
+} {
+  if (!onVolume || typeof AudioContext === "undefined") {
+    return { addStream: () => {}, close: () => {} };
+  }
+  let ctx: any = null;
+  const analysers: Array<{ analyser: any; data: Uint8Array }> = [];
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let smoothed = 0;
+
+  const startLoop = () => {
+    if (timer !== null) return;
+    timer = setInterval(() => {
+      let peak = 0;
+      for (const entry of analysers) {
+        try {
+          entry.analyser.getByteTimeDomainData(entry.data);
+          let sumSq = 0;
+          for (let i = 0; i < entry.data.length; i += 1) {
+            const norm = (entry.data[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / entry.data.length);
+          const scaled = Math.min(1, rms * 4.2);
+          if (scaled > peak) peak = scaled;
+        } catch {
+          // ignore
+        }
+      }
+      smoothed = peak > smoothed ? smoothed * 0.35 + peak * 0.65 : smoothed * 0.72 + peak * 0.28;
+      onVolume(smoothed < 0.015 ? 0 : smoothed);
+    }, 45);
+  };
+
+  return {
+    addStream(stream: MinimalMediaStream) {
+      try {
+        if (!ctx) {
+          ctx = new AudioContext();
+          if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+        }
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.5;
+        source.connect(analyser);
+        analysers.push({ analyser, data: new Uint8Array(analyser.fftSize) });
+        startLoop();
+      } catch {
+        // non-fatal meter setup failure
+      }
+    },
+    close() {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+      analysers.length = 0;
+      onVolume(0);
+      if (ctx) {
+        const toClose = ctx;
+        ctx = null;
+        void toClose.close?.().catch(() => {});
+      }
+    },
+  };
+}
+
+function computeFloatChunkVolume(chunk: Float32Array): number {
+  if (chunk.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < chunk.length; i += 1) {
+    sumSq += chunk[i] * chunk[i];
+  }
+  const rms = Math.sqrt(sumSq / chunk.length);
+  return Math.min(1, rms * 4.2);
 }
 
 async function createLoopbackAecSink(
@@ -238,6 +362,9 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         },
       });
 
+      const meter = createStreamVolumeMonitor(opts.onVolume);
+      meter.addStream(micStream);
+
       const pc = new RTCPeerConnection();
       let remoteAudioEl: MinimalAudioElement | null = null;
       let closed = false;
@@ -245,6 +372,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
       const close = async () => {
         if (closed) return;
         closed = true;
+        meter.close();
         try {
           dc.close();
         } catch {
@@ -272,6 +400,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         if (ev.streams[0]) {
           remoteAudioEl?.remove();
           remoteAudioEl = attachHiddenAudioElement(ev.streams[0]);
+          meter.addStream(ev.streams[0]);
         }
       };
 
@@ -446,6 +575,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           for (const track of micStream.getAudioTracks()) {
             track.enabled = !muted;
           }
+          if (muted) opts.onVolume?.(0);
         },
         interrupt() {
           audioOutputActive = false;
@@ -490,12 +620,16 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         },
       });
 
+      const meter = createStreamVolumeMonitor(opts.onVolume);
+      meter.addStream(micStream);
+
       const pc = new RTCPeerConnection();
       let closed = false;
 
       const close = async () => {
         if (closed) return;
         closed = true;
+        meter.close();
         try {
           dc.close();
         } catch {
@@ -635,7 +769,12 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
       const CHUNK_SAMPLES_24K = 2400; // 100ms at 24kHz
 
       const handleFloatChunk = (chunk: Float32Array) => {
-        if (closed || muted || opts.shouldSuppressUplink()) return;
+        if (closed) return;
+        if (muted || opts.shouldSuppressUplink()) {
+          if (muted) opts.onVolume?.(0);
+          return;
+        }
+        opts.onVolume?.(computeFloatChunkVolume(chunk));
         const pcm = downsampleFloat32ToInt16(chunk, ctx.sampleRate, 24000);
         for (let i = 0; i < pcm.length; i += 1) {
           pendingSamples.push(pcm[i]);
@@ -646,7 +785,6 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         }
       };
 
-      // Prefer Blob-loaded AudioWorklet; fall back cleanly to ScriptProcessorNode if restricted.
       let workletLoaded = false;
       if (
         ctx.audioWorklet &&
@@ -687,7 +825,6 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         silentGain.connect(ctx.destination);
       }
 
-      // Playback pipeline (voice mode only): route via loopback RTCPeerConnection for WebRTC AEC.
       let playbackDest: any = ctx.destination;
       let loopbackSink: { close: () => void } | null = null;
       if (opts.mode === "voice" && typeof ctx.createMediaStreamDestination === "function") {
@@ -719,6 +856,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
         if (closed || opts.mode !== "voice") return;
         const floats = decodePcm16Base64(pcm16Base64);
         if (floats.length === 0) return;
+        opts.onVolume?.(computeFloatChunkVolume(floats));
         if (ctx.state === "suspended") {
           void ctx.resume().catch(() => {});
         }
@@ -743,6 +881,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           for (const track of micStream.getAudioTracks()) {
             track.enabled = !nextMuted;
           }
+          if (nextMuted) opts.onVolume?.(0);
         },
         enqueuePcm16Base64,
         flushPlayback,
@@ -754,6 +893,7 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
           closed = true;
           flushPlayback();
           pendingSamples = [];
+          opts.onVolume?.(0);
           try {
             captureNode?.disconnect();
             sourceNode?.disconnect();
@@ -777,11 +917,92 @@ export function createWebVoiceRuntimeDriver(): VoiceRuntimeDriver {
   };
 }
 
+// ============================================================================
+// Native Paseo Composer Button Takeover + In-Place Native Overlay UI
+// ============================================================================
+
+function parseCssPx(value: string | undefined): number {
+  if (!value) return 0;
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function snapToRoundedComposerBox(el: MinimalDomElement): MinimalDomElement {
+  let best = el;
+  const baseRect = el.getBoundingClientRect();
+  const baseRadius = parseCssPx(window?.getComputedStyle?.(el)?.borderRadius);
+  if (baseRadius >= 8) return el;
+
+  let cur = el.parentElement;
+  for (let i = 0; i < 3 && cur; i += 1) {
+    const rect = cur.getBoundingClientRect();
+    if (rect.height > baseRect.height + 40 || rect.width > baseRect.width + 48) {
+      break;
+    }
+    const radius = parseCssPx(window?.getComputedStyle?.(cur)?.borderRadius);
+    if (radius >= 8) {
+      best = cur;
+      break;
+    }
+    cur = cur.parentElement;
+  }
+  return best;
+}
+
+function findComposerBoxFromButton(buttonEl: MinimalDomElement | null): MinimalDomElement | null {
+  let cur: MinimalDomElement | null = buttonEl;
+  for (let depth = 0; cur && depth < 14; depth += 1) {
+    const hasEditor = Boolean(
+      cur.querySelector('[contenteditable="true"], textarea, [role="textbox"]'),
+    );
+    if (hasEditor) {
+      const rect = cur.getBoundingClientRect();
+      if (rect.width >= 200 && rect.height >= 44) {
+        return snapToRoundedComposerBox(cur);
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function findVisibleComposerBox(): MinimalDomElement | null {
+  if (typeof document === "undefined" || !document) return null;
+  const editors = document.querySelectorAll('[contenteditable="true"], textarea, [role="textbox"]');
+  let best: MinimalDomElement | null = null;
+  let bestBottom = -1;
+  for (const editor of editors) {
+    const edRect = editor.getBoundingClientRect();
+    if (edRect.width < 120 || edRect.height < 16) continue;
+    let cur: MinimalDomElement | null = editor.parentElement;
+    for (let depth = 0; cur && depth < 10; depth += 1) {
+      const buttons = cur.querySelectorAll('[role="button"], button');
+      let hasComposerBtn = false;
+      for (const b of buttons) {
+        if (classifyNativeButtonLabel(b.getAttribute("aria-label"))) {
+          hasComposerBtn = true;
+          break;
+        }
+      }
+      if (hasComposerBtn) {
+        const rect = cur.getBoundingClientRect();
+        if (rect.width >= 200 && rect.height >= 44 && rect.bottom > bestBottom) {
+          best = snapToRoundedComposerBox(cur);
+          bestBottom = rect.bottom;
+        }
+        break;
+      }
+      cur = cur.parentElement;
+    }
+  }
+  return best;
+}
+
 export function installNativeButtonTakeover(opts: {
   getFlags: () => { voiceMode: boolean; dictation: boolean; isCallActive: boolean };
   hasFocusedHostComposer: () => boolean;
-  onVoiceModePress: () => void;
-  onDictationPress: () => void;
+  onVoiceModePress: (composerAnchorEl: unknown) => void;
+  onDictationPress: (composerAnchorEl: unknown) => void;
 }): () => void {
   if (Platform.OS !== "web" || typeof document === "undefined" || !document) {
     return () => {};
@@ -799,6 +1020,7 @@ export function installNativeButtonTakeover(opts: {
     if (typeof maybeEl.closest !== "function") return null;
     const button = maybeEl.closest('[role="button"], button');
     if (!button) return null;
+    if (button.disabled || button.getAttribute("aria-disabled") === "true") return null;
     const kind = classifyNativeButtonLabel(button.getAttribute("aria-label"));
     if (!kind) return null;
 
@@ -811,14 +1033,15 @@ export function installNativeButtonTakeover(opts: {
     return { el: button, kind };
   };
 
-  const triggerOnce = (kind: "voice_mode" | "dictation") => {
+  const triggerOnce = (el: MinimalDomElement, kind: "voice_mode" | "dictation") => {
     const now = Date.now();
     if (now - lastTriggerAt < 250) return;
     lastTriggerAt = now;
+    const composerBox = findComposerBoxFromButton(el);
     if (kind === "voice_mode") {
-      opts.onVoiceModePress();
+      opts.onVoiceModePress(composerBox);
     } else {
-      opts.onDictationPress();
+      opts.onDictationPress(composerBox);
     }
   };
 
@@ -854,16 +1077,16 @@ export function installNativeButtonTakeover(opts: {
     if (!matched) return;
     ev.preventDefault();
     ev.stopImmediatePropagation();
-    triggerOnce(matched.kind);
+    triggerOnce(matched.el, matched.kind);
   };
 
   const onKeyDown = (ev: MinimalDomEvent) => {
-    if (ev.key !== "Enter" && ev.key !== " ") return;
+    if (ev.repeat || (ev.key !== "Enter" && ev.key !== " ")) return;
     const matched = findMatchedButton(ev.target);
     if (!matched) return;
     ev.preventDefault();
     ev.stopImmediatePropagation();
-    triggerOnce(matched.kind);
+    triggerOnce(matched.el, matched.kind);
   };
 
   document.addEventListener("pointerdown", onPointerDown, { capture: true });
@@ -878,5 +1101,815 @@ export function installNativeButtonTakeover(opts: {
     document.removeEventListener("pointercancel", onPointerCancel, { capture: true });
     document.removeEventListener("click", onClick, { capture: true });
     document.removeEventListener("keydown", onKeyDown, { capture: true });
+  };
+}
+
+const OVERLAY_STYLE_ID = "paseo-realtime-voice-native-overlay-styles";
+
+function ensureOverlayStyles() {
+  if (typeof document === "undefined" || !document || !document.head) return;
+  if (document.getElementById(OVERLAY_STYLE_ID)) return;
+  const style = document.createElement("style");
+  style.id = OVERLAY_STYLE_ID;
+  style.textContent = `
+    @keyframes paseo-rt-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes paseo-rt-pulse {
+      0%, 100% { transform: scaleY(1); }
+      50% { transform: scaleY(1.22); }
+    }
+    .paseo-rt-btn {
+      transition: opacity 120ms ease, transform 100ms ease, filter 120ms ease;
+      cursor: pointer;
+      border: none;
+      outline: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .paseo-rt-btn:hover { filter: brightness(1.08); }
+    .paseo-rt-btn:active { transform: scale(0.95); }
+    .paseo-rt-spinner {
+      width: 20px;
+      height: 20px;
+      border-radius: 9999px;
+      border: 2.5px solid rgba(255,255,255,0.28);
+      border-top-color: currentColor;
+      animation: paseo-rt-spin 750ms linear infinite;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+const SVG_X = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`;
+const SVG_PENCIL = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/></svg>`;
+const SVG_ARROW_UP = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>`;
+const SVG_MIC = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`;
+const SVG_MIC_OFF = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`;
+const SVG_STOP_SQUARE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2.5"/></svg>`;
+const SVG_EXPAND = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>`;
+
+function formatDuration(startedAt: number | null): string {
+  if (!startedAt) return "00:00";
+  const elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+  const mins = Math.floor(elapsed / 60);
+  const secs = elapsed % 60;
+  return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+}
+
+export interface NativeComposerOverlayController {
+  setAnchor(anchorEl: unknown): void;
+  reposition(): void;
+  setSuppressed(suppressed: boolean): void;
+  setTheme(colors: PluginTheme["colors"]): void;
+  render(snapshot: VoiceStoreSnapshot): void;
+  setVolume(volume: number): void;
+  destroy(): void;
+}
+
+/**
+ * Renders Paseo's exact native DictationOverlay and RealtimeVoiceOverlay directly over the
+ * active composer box on Desktop / Web (zero Popover modal).
+ */
+export function createNativeComposerOverlay(actions: {
+  onCancelDictation: () => void;
+  onAcceptDictation: (send: boolean) => void;
+  onToggleMute: () => void;
+  onStopCall: () => void;
+  onInterrupt: () => void;
+  onOpenConsole: () => void;
+  onOpenSettings: () => void;
+  onDismissError: () => void;
+}): NativeComposerOverlayController {
+  if (Platform.OS !== "web" || typeof document === "undefined" || !document) {
+    return {
+      setAnchor: () => {},
+      reposition: () => {},
+      setSuppressed: () => {},
+      setTheme: () => {},
+      render: () => {},
+      setVolume: () => {},
+      destroy: () => {},
+    };
+  }
+
+  ensureOverlayStyles();
+
+  let colors: PluginTheme["colors"] = {
+    surface0: "#111215",
+    surface1: "#191a1f",
+    surface2: "#23252c",
+    border: "#2e313b",
+    foreground: "#f4f5f7",
+    foregroundMuted: "#9ca3af",
+    accent: "#3b82f6",
+    accentForeground: "#ffffff",
+    statusSuccess: "#22c55e",
+    statusWarning: "#f59e0b",
+    statusDanger: "#dc2626",
+  };
+
+  let anchorEl: MinimalDomElement | null = null;
+  let rootEl: MinimalDomElement | null = null;
+  let meterBars: MinimalDomElement[] = [];
+  let timerEl: MinimalDomElement | null = null;
+  let previewEl: MinimalDomElement | null = null;
+  let voiceStatusEl: MinimalDomElement | null = null;
+  let voiceCaptionEl: MinimalDomElement | null = null;
+  let resizeObserver: { observe(el: MinimalDomElement): void; disconnect(): void } | null = null;
+  let durationInterval: ReturnType<typeof setInterval> | null = null;
+  let keydownAttached = false;
+  let currentMode: "none" | "dictation" | "voice" | "error" = "none";
+  let renderedKey = "";
+  let suppressed = false;
+  let lastSnapshot: VoiceStoreSnapshot | null = null;
+  let lastVolume = 0;
+
+  const positionRoot = () => {
+    if (!rootEl) return;
+    let target = anchorEl;
+    if (!target || !target.isConnected) {
+      target = findVisibleComposerBox();
+      anchorEl = target;
+    }
+    const rect = target?.getBoundingClientRect();
+    if (rect && rect.width >= 200 && rect.height >= 40) {
+      const computed = window?.getComputedStyle?.(target!);
+      const parsedRadius = parseCssPx(computed?.borderRadius);
+      rootEl.style.left = `${Math.round(rect.left)}px`;
+      rootEl.style.top = `${Math.round(rect.top)}px`;
+      rootEl.style.bottom = "";
+      rootEl.style.width = `${Math.round(rect.width)}px`;
+      rootEl.style.minHeight = `${Math.max(68, Math.round(rect.height))}px`;
+      rootEl.style.height = `${Math.max(68, Math.round(rect.height))}px`;
+      rootEl.style.borderRadius = parsedRadius >= 6 && computed?.borderRadius ? computed.borderRadius : "16px";
+      rootEl.style.transform = "none";
+    } else {
+      const vw = window?.innerWidth ?? 1200;
+      const width = Math.min(620, Math.max(320, vw - 48));
+      rootEl.style.left = "50%";
+      rootEl.style.top = "";
+      rootEl.style.bottom = "20px";
+      rootEl.style.width = `${width}px`;
+      rootEl.style.height = "68px";
+      rootEl.style.minHeight = "68px";
+      rootEl.style.borderRadius = "16px";
+      rootEl.style.transform = "translateX(-50%)";
+    }
+  };
+
+  const onWindowLayout = () => positionRoot();
+
+  const onGlobalKeyDown = (ev: MinimalDomEvent) => {
+    if (currentMode !== "dictation") return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      actions.onCancelDictation();
+    } else if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      actions.onAcceptDictation(false);
+    }
+  };
+
+  const unmount = () => {
+    if (durationInterval !== null) {
+      clearInterval(durationInterval);
+      durationInterval = null;
+    }
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    window?.removeEventListener("resize", onWindowLayout);
+    window?.removeEventListener("scroll", onWindowLayout, { capture: true });
+    if (keydownAttached) {
+      document?.removeEventListener("keydown", onGlobalKeyDown, { capture: true });
+      keydownAttached = false;
+    }
+    if (rootEl) {
+      rootEl.remove();
+      rootEl = null;
+    }
+    meterBars = [];
+    timerEl = null;
+    previewEl = null;
+    voiceStatusEl = null;
+    voiceCaptionEl = null;
+    currentMode = "none";
+    renderedKey = "";
+  };
+
+  const ensureMounted = () => {
+    if (!rootEl && document?.body) {
+      rootEl = document.createElement("div");
+      rootEl.setAttribute("data-paseo-realtime-overlay", "true");
+      Object.assign(rootEl.style, {
+        position: "fixed",
+        zIndex: "9990",
+        boxSizing: "border-box",
+        display: "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        padding: "0 16px",
+        gap: "12px",
+        fontFamily:
+          '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif',
+        boxShadow: "0 8px 28px rgba(0,0,0,0.28)",
+      });
+      document.body.appendChild(rootEl);
+      window?.addEventListener("resize", onWindowLayout);
+      window?.addEventListener("scroll", onWindowLayout, { capture: true });
+      if (typeof ResizeObserver !== "undefined" && anchorEl) {
+        resizeObserver = new ResizeObserver(positionRoot);
+        resizeObserver.observe(anchorEl);
+      }
+    }
+    positionRoot();
+  };
+
+  const applyMeterVisual = (volume: number, muted: boolean, active: boolean) => {
+    if (meterBars.length !== 3) return;
+    const multipliers = [1.2, 1.05, 0.9];
+    const minH = 12;
+    const maxBoost = 28;
+    const v = muted ? 0 : volume;
+    const baseOpacity = muted ? 0.3 : active ? 0.92 : 0.55;
+    for (let i = 0; i < 3; i += 1) {
+      const bar = meterBars[i];
+      const h = Math.round(minH + maxBoost * v * multipliers[i]);
+      bar.style.height = `${h}px`;
+      bar.style.opacity = String(Math.min(1, baseOpacity + (active && !muted ? v * 0.25 : 0)));
+      bar.style.animation =
+        !muted && v < 0.02
+          ? `paseo-rt-pulse ${800 + i * 200}ms ease-in-out ${i * 180}ms infinite`
+          : "none";
+    }
+  };
+
+  const makeCircleButton = (opts: {
+    size: number;
+    bg: string;
+    color: string;
+    border?: string;
+    svg: string;
+    title: string;
+    onClick: () => void;
+  }): MinimalDomElement => {
+    const btn = document!.createElement("button");
+    btn.setAttribute("type", "button");
+    btn.setAttribute("aria-label", opts.title);
+    btn.setAttribute("class", "paseo-rt-btn");
+    btn.title = opts.title;
+    Object.assign(btn.style, {
+      width: `${opts.size}px`,
+      height: `${opts.size}px`,
+      borderRadius: "9999px",
+      backgroundColor: opts.bg,
+      color: opts.color,
+      border: opts.border ?? "none",
+      padding: "0",
+    });
+    btn.innerHTML = opts.svg;
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      opts.onClick();
+    });
+    return btn;
+  };
+
+  const createMeterElement = (barColor: string): MinimalDomElement => {
+    const wrap = document!.createElement("div");
+    Object.assign(wrap.style, {
+      display: "flex",
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: "8px",
+      width: "44px",
+      height: "44px",
+      flexShrink: "0",
+    });
+    meterBars = [];
+    for (let i = 0; i < 3; i += 1) {
+      const bar = document!.createElement("div");
+      Object.assign(bar.style, {
+        width: "8px",
+        height: "12px",
+        borderRadius: "4px",
+        backgroundColor: barColor,
+        transition: "height 75ms cubic-bezier(0.22, 1, 0.36, 1), opacity 120ms ease",
+      });
+      wrap.appendChild(bar);
+      meterBars.push(bar);
+    }
+    return wrap;
+  };
+
+  const render = (snap: VoiceStoreSnapshot) => {
+    lastSnapshot = snap;
+
+    const isDictation =
+      snap.dictationStatus === "connecting" ||
+      snap.dictationStatus === "listening" ||
+      snap.dictationStatus === "committing";
+    const isVoice = snap.callStatus === "connecting" || snap.callStatus === "connected";
+    const isError =
+      !isDictation &&
+      !isVoice &&
+      Boolean(snap.error) &&
+      (snap.callStatus === "error" || snap.dictationStatus === "error");
+
+    if (suppressed || (!isDictation && !isVoice && !isError)) {
+      unmount();
+      return;
+    }
+
+    ensureMounted();
+    if (!rootEl) return;
+
+    const getVoiceStatusText = (s: VoiceStoreSnapshot) =>
+      s.callStatus === "connecting"
+        ? "Connecting to GPT Realtime..."
+        : s.muted
+          ? "Muted · GPT Realtime"
+          : s.activeTool
+            ? `Running ${s.activeTool}...`
+            : s.speakingState === "speaking"
+              ? "Speaking"
+              : s.speakingState === "listening"
+                ? "Listening"
+                : s.speakingState === "thinking"
+                  ? "Thinking..."
+                  : `GPT Realtime · ${s.focusedAgentTitle ?? "Global"}`;
+
+    if (isDictation) {
+      const nextKey = `dictation:${snap.dictationStatus}`;
+      currentMode = "dictation";
+      if (!keydownAttached) {
+        document?.addEventListener("keydown", onGlobalKeyDown, { capture: true });
+        keydownAttached = true;
+      }
+
+      if (renderedKey !== nextKey) {
+        renderedKey = nextKey;
+        if (durationInterval !== null) {
+          clearInterval(durationInterval);
+          durationInterval = null;
+        }
+        rootEl.innerHTML = "";
+        meterBars = [];
+        timerEl = null;
+        previewEl = null;
+        voiceStatusEl = null;
+        voiceCaptionEl = null;
+
+        rootEl.style.backgroundColor = colors.accent;
+        rootEl.style.border = "none";
+        rootEl.style.color = colors.accentForeground;
+
+        // Left: Cancel (X) button — exact Paseo DictationOverlay tone="dim"
+        const cancelBtn = makeCircleButton({
+          size: 44,
+          bg: "rgba(0, 0, 0, 0.16)",
+          color: colors.accentForeground,
+          svg: SVG_X,
+          title: "Cancel dictation (Esc)",
+          onClick: actions.onCancelDictation,
+        });
+        rootEl.appendChild(cancelBtn);
+
+        // Center: 3-bar VolumeMeter + tabular-nums timer + subtle live preview
+        const center = document!.createElement("div");
+        Object.assign(center.style, {
+          flex: "1",
+          minWidth: "0",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: "2px",
+        });
+
+        const topRow = document!.createElement("div");
+        Object.assign(topRow.style, {
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: "14px",
+        });
+
+        topRow.appendChild(createMeterElement(colors.accentForeground));
+
+        timerEl = document!.createElement("span");
+        Object.assign(timerEl.style, {
+          fontSize: "17px",
+          fontWeight: "600",
+          fontVariantNumeric: "tabular-nums",
+          color: colors.accentForeground,
+        });
+        topRow.appendChild(timerEl);
+        center.appendChild(topRow);
+
+        previewEl = document!.createElement("div");
+        Object.assign(previewEl.style, {
+          maxWidth: "100%",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+          fontSize: "12px",
+          opacity: "0.88",
+          color: colors.accentForeground,
+          display: "none",
+        });
+        center.appendChild(previewEl);
+        rootEl.appendChild(center);
+
+        // Right: Insert (Pencil) + Send (ArrowUp) — exact Paseo DictationOverlay actions
+        const right = document!.createElement("div");
+        Object.assign(right.style, {
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "flex-end",
+          gap: "8px",
+          width: "96px",
+          flexShrink: "0",
+        });
+
+        if (snap.dictationStatus === "connecting" || snap.dictationStatus === "committing") {
+          const spinWrap = document!.createElement("div");
+          Object.assign(spinWrap.style, {
+            width: "44px",
+            height: "44px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            color: colors.accentForeground,
+          });
+          const spinner = document!.createElement("div");
+          spinner.setAttribute("class", "paseo-rt-spinner");
+          spinWrap.appendChild(spinner);
+          right.appendChild(spinWrap);
+        } else {
+          right.appendChild(
+            makeCircleButton({
+              size: 44,
+              bg: "rgba(255, 255, 255, 0.24)",
+              color: colors.accentForeground,
+              svg: SVG_PENCIL,
+              title: "Insert into composer (Enter)",
+              onClick: () => actions.onAcceptDictation(false),
+            }),
+          );
+          right.appendChild(
+            makeCircleButton({
+              size: 44,
+              bg: colors.accentForeground,
+              color: colors.accent,
+              svg: SVG_ARROW_UP,
+              title: "Insert and send",
+              onClick: () => actions.onAcceptDictation(true),
+            }),
+          );
+        }
+        rootEl.appendChild(right);
+
+        if (snap.dictationStatus === "listening") {
+          durationInterval = setInterval(() => {
+            if (timerEl && lastSnapshot?.dictationStartedAt) {
+              timerEl.textContent = formatDuration(lastSnapshot.dictationStartedAt);
+            }
+          }, 500);
+        }
+      }
+
+      if (timerEl) {
+        timerEl.textContent =
+          snap.dictationStatus === "connecting"
+            ? "Connecting..."
+            : snap.dictationStatus === "committing"
+              ? "Transcribing..."
+              : formatDuration(snap.dictationStartedAt);
+      }
+      if (previewEl) {
+        if (snap.dictationPreview) {
+          previewEl.textContent = snap.dictationPreview;
+          previewEl.style.display = "block";
+        } else {
+          previewEl.textContent = "";
+          previewEl.style.display = "none";
+        }
+      }
+
+      applyMeterVisual(
+        lastVolume,
+        snap.dictationStatus !== "listening",
+        snap.dictationStatus === "listening",
+      );
+      return;
+    }
+
+    if (keydownAttached) {
+      document?.removeEventListener("keydown", onGlobalKeyDown, { capture: true });
+      keydownAttached = false;
+    }
+
+    if (durationInterval !== null) {
+      clearInterval(durationInterval);
+      durationInterval = null;
+    }
+
+    if (isVoice) {
+      const nextKey = `voice:${snap.callStatus}:${snap.muted}`;
+      currentMode = "voice";
+
+      if (renderedKey !== nextKey) {
+        renderedKey = nextKey;
+        rootEl.innerHTML = "";
+        meterBars = [];
+        timerEl = null;
+        previewEl = null;
+        voiceStatusEl = null;
+        voiceCaptionEl = null;
+
+        rootEl.style.backgroundColor = colors.surface1;
+        rootEl.style.border = `1px solid ${colors.border}`;
+        rootEl.style.color = colors.foreground;
+
+        // Left + Center: 3-bar VolumeMeter + subtle single-line live caption/status
+        const center = document!.createElement("div");
+        Object.assign(center.style, {
+          flex: "1",
+          minWidth: "0",
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: "16px",
+        });
+
+        center.appendChild(createMeterElement(colors.foreground));
+
+        const info = document!.createElement("div");
+        Object.assign(info.style, {
+          minWidth: "0",
+          maxWidth: "70%",
+          display: "flex",
+          flexDirection: "column",
+          gap: "2px",
+          cursor: "pointer",
+        });
+        info.title = "Open Realtime Voice Console";
+        info.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          actions.onOpenConsole();
+        });
+
+        voiceStatusEl = document!.createElement("div");
+        Object.assign(voiceStatusEl.style, {
+          fontSize: "13px",
+          fontWeight: "600",
+          color: colors.foreground,
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+        });
+        info.appendChild(voiceStatusEl);
+
+        voiceCaptionEl = document!.createElement("div");
+        Object.assign(voiceCaptionEl.style, {
+          fontSize: "12px",
+          color: colors.foregroundMuted,
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          display: "none",
+        });
+        info.appendChild(voiceCaptionEl);
+
+        center.appendChild(info);
+        rootEl.appendChild(center);
+
+        // Right: Expand console (subtle) + Mute (44x44) + Stop (44x44 red square)
+        const right = document!.createElement("div");
+        Object.assign(right.style, {
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          gap: "8px",
+          flexShrink: "0",
+        });
+
+        right.appendChild(
+          makeCircleButton({
+            size: 34,
+            bg: "transparent",
+            color: colors.foregroundMuted,
+            svg: SVG_EXPAND,
+            title: "Open Realtime Voice Console",
+            onClick: actions.onOpenConsole,
+          }),
+        );
+
+        const muteBtn = makeCircleButton({
+          size: 44,
+          bg: snap.muted ? "#dc2626" : colors.surface0,
+          color: snap.muted ? "#ffffff" : colors.foreground,
+          border: `1px solid ${snap.muted ? "#991b1b" : colors.border}`,
+          svg: snap.muted ? SVG_MIC_OFF : SVG_MIC,
+          title: snap.muted ? "Unmute" : "Mute",
+          onClick: actions.onToggleMute,
+        });
+        if (snap.callStatus === "connecting") {
+          muteBtn.style.opacity = "0.5";
+          muteBtn.disabled = true;
+        }
+        right.appendChild(muteBtn);
+
+        const stopBtn = makeCircleButton({
+          size: 44,
+          bg: "#dc2626",
+          color: "#ffffff",
+          border: "1px solid #991b1b",
+          svg:
+            snap.callStatus === "connecting"
+              ? `<div class="paseo-rt-spinner"></div>`
+              : SVG_STOP_SQUARE,
+          title: "End voice call",
+          onClick: actions.onStopCall,
+        });
+        right.appendChild(stopBtn);
+
+        rootEl.appendChild(right);
+      }
+
+      if (voiceStatusEl) {
+        voiceStatusEl.textContent = getVoiceStatusText(snap);
+      }
+      if (voiceCaptionEl) {
+        const latest = snap.transcript[snap.transcript.length - 1];
+        if (latest?.text) {
+          voiceCaptionEl.textContent = latest.text;
+          voiceCaptionEl.style.display = "block";
+        } else {
+          voiceCaptionEl.textContent = "";
+          voiceCaptionEl.style.display = "none";
+        }
+      }
+
+      applyMeterVisual(
+        lastVolume,
+        snap.muted || snap.callStatus === "connecting",
+        snap.speakingState === "speaking" || snap.speakingState === "listening",
+      );
+      return;
+    }
+
+    // Compact inline error bar (replaces Popover errors)
+    const nextErrorKey = `error:${snap.error ?? ""}`;
+    currentMode = "error";
+    if (renderedKey === nextErrorKey) return;
+    renderedKey = nextErrorKey;
+    rootEl.innerHTML = "";
+    meterBars = [];
+    timerEl = null;
+    previewEl = null;
+    voiceStatusEl = null;
+    voiceCaptionEl = null;
+
+    rootEl.style.backgroundColor = colors.surface1;
+    rootEl.style.border = `1px solid ${colors.statusDanger}`;
+    rootEl.style.color = colors.foreground;
+
+    const msg = document!.createElement("div");
+    Object.assign(msg.style, {
+      flex: "1",
+      minWidth: "0",
+      fontSize: "13px",
+      color: colors.statusDanger,
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    });
+    msg.textContent = snap.error ?? "Realtime Voice error";
+    msg.title = snap.error ?? "";
+    rootEl.appendChild(msg);
+
+    const actionsRow = document!.createElement("div");
+    Object.assign(actionsRow.style, {
+      display: "flex",
+      flexDirection: "row",
+      alignItems: "center",
+      gap: "8px",
+      flexShrink: "0",
+    });
+
+    const settingsBtn = document!.createElement("button");
+    settingsBtn.setAttribute("type", "button");
+    settingsBtn.setAttribute("class", "paseo-rt-btn");
+    Object.assign(settingsBtn.style, {
+      padding: "6px 10px",
+      borderRadius: "8px",
+      backgroundColor: colors.surface2,
+      color: colors.foreground,
+      fontSize: "12px",
+      border: `1px solid ${colors.border}`,
+    });
+    settingsBtn.textContent = "Settings";
+    settingsBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.onDismissError();
+      actions.onOpenSettings();
+    });
+    actionsRow.appendChild(settingsBtn);
+
+    actionsRow.appendChild(
+      makeCircleButton({
+        size: 32,
+        bg: colors.surface2,
+        color: colors.foregroundMuted,
+        svg: SVG_X,
+        title: "Dismiss",
+        onClick: actions.onDismissError,
+      }),
+    );
+
+    rootEl.appendChild(actionsRow);
+  };
+
+  return {
+    setAnchor(el: unknown) {
+      if (el && typeof el === "object") {
+        anchorEl = el as MinimalDomElement;
+        if (rootEl && typeof ResizeObserver !== "undefined") {
+          resizeObserver?.disconnect();
+          resizeObserver = new ResizeObserver(positionRoot);
+          resizeObserver.observe(anchorEl);
+        }
+        positionRoot();
+      }
+    },
+    reposition() {
+      anchorEl = null;
+      if (rootEl) {
+        positionRoot();
+      }
+    },
+    setSuppressed(nextSuppressed: boolean) {
+      if (suppressed === nextSuppressed) return;
+      suppressed = nextSuppressed;
+      if (suppressed) {
+        unmount();
+      } else if (lastSnapshot) {
+        anchorEl = null;
+        render(lastSnapshot);
+      }
+    },
+    setTheme(nextColors: PluginTheme["colors"]) {
+      const changed =
+        colors.surface0 !== nextColors.surface0 ||
+        colors.surface1 !== nextColors.surface1 ||
+        colors.surface2 !== nextColors.surface2 ||
+        colors.border !== nextColors.border ||
+        colors.foreground !== nextColors.foreground ||
+        colors.foregroundMuted !== nextColors.foregroundMuted ||
+        colors.accent !== nextColors.accent ||
+        colors.accentForeground !== nextColors.accentForeground ||
+        colors.statusDanger !== nextColors.statusDanger;
+      if (!changed) return;
+      colors = nextColors;
+      renderedKey = "";
+      if (lastSnapshot && currentMode !== "none") {
+        render(lastSnapshot);
+      }
+    },
+    render,
+    setVolume(volume: number) {
+      lastVolume = volume;
+      if (!lastSnapshot || currentMode === "none") return;
+      if (currentMode === "dictation") {
+        applyMeterVisual(
+          volume,
+          lastSnapshot.dictationStatus !== "listening",
+          lastSnapshot.dictationStatus === "listening",
+        );
+      } else if (currentMode === "voice") {
+        applyMeterVisual(
+          volume,
+          lastSnapshot.muted || lastSnapshot.callStatus === "connecting",
+          lastSnapshot.speakingState === "speaking" || lastSnapshot.speakingState === "listening",
+        );
+      }
+    },
+    destroy: unmount,
   };
 }
