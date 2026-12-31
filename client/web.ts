@@ -1327,6 +1327,10 @@ function ensureOverlayStyles() {
       0%, 100% { transform: scaleY(1); }
       50% { transform: scaleY(1.22); }
     }
+    @keyframes paseo-rt-rec-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.82); }
+    }
     .paseo-rt-btn {
       transition: opacity 120ms ease, transform 100ms ease, filter 120ms ease;
       cursor: pointer;
@@ -1344,7 +1348,7 @@ function ensureOverlayStyles() {
       width: 18px;
       height: 18px;
       border-radius: 9999px;
-      border: 2px solid rgba(255,255,255,0.32);
+      border: 2px solid rgba(148,163,184,0.3);
       border-top-color: currentColor;
       animation: paseo-rt-spin 700ms linear infinite;
     }
@@ -1372,6 +1376,52 @@ function formatDuration(startedAt: number | null): string {
   const mins = Math.floor(elapsed / 60);
   const secs = elapsed % 60;
   return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "").trim();
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  return `rgba(148, 163, 184, ${alpha})`;
+}
+
+function isLightColor(color: string): boolean {
+  const s = color.trim();
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (s.startsWith("#")) {
+    const hex = s.slice(1);
+    if (hex.length === 3) {
+      r = parseInt(hex[0] + hex[0], 16);
+      g = parseInt(hex[1] + hex[1], 16);
+      b = parseInt(hex[2] + hex[2], 16);
+    } else if (hex.length >= 6) {
+      r = parseInt(hex.slice(0, 2), 16);
+      g = parseInt(hex.slice(2, 4), 16);
+      b = parseInt(hex.slice(4, 6), 16);
+    } else {
+      return false;
+    }
+  } else {
+    const m = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (!m) return false;
+    r = Number(m[1]);
+    g = Number(m[2]);
+    b = Number(m[3]);
+  }
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return false;
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.62;
 }
 
 export interface NativeComposerOverlayController {
@@ -1430,6 +1480,10 @@ export function createNativeComposerOverlay(actions: {
   let rootEl: MinimalDomElement | null = null;
   let timerEl: MinimalDomElement | null = null;
   let previewEl: MinimalDomElement | null = null;
+  let dictationCenterEl: MinimalDomElement | null = null;
+  let dictationDotEl: MinimalDomElement | null = null;
+  let dictationRightEl: MinimalDomElement | null = null;
+  let dictationActionsMode: "" | "busy" | "ready" = "";
   let voiceCenterEl: MinimalDomElement | null = null;
   let voiceCaptionEl: MinimalDomElement | null = null;
   let voiceMuteBtnEl: MinimalDomElement | null = null;
@@ -1439,7 +1493,6 @@ export function createNativeComposerOverlay(actions: {
   let programmaticCaptionScroll = false;
   let waveCanvasEl: MinimalCanvasElement | null = null;
   let waveCtx: MinimalCanvas2dContext | null = null;
-  let waveVariant: "voice" | "dictation" = "voice";
   let waveWidth = 180;
   let waveHeight = 76;
   let waveMode: "live" | "connecting" | "muted" = "live";
@@ -1543,6 +1596,10 @@ export function createNativeComposerOverlay(actions: {
     }
     timerEl = null;
     previewEl = null;
+    dictationCenterEl = null;
+    dictationDotEl = null;
+    dictationRightEl = null;
+    dictationActionsMode = "";
     voiceCenterEl = null;
     voiceCaptionEl = null;
     voiceMuteBtnEl = null;
@@ -1582,20 +1639,12 @@ export function createNativeComposerOverlay(actions: {
     positionRoot();
   };
 
-  const VOICE_WAVE_SPECS = [
+  const AURORA_WAVE_SPECS = [
     { c0: "#7c3aed", c1: "#6366f1", glow: "rgba(124, 58, 237, 0.75)", freq: 1.35, speed: 1.9, scale: 0.94, offset: 0.2 },
     { c0: "#06b6d4", c1: "#38bdf8", glow: "rgba(6, 182, 212, 0.8)", freq: 1.85, speed: -2.4, scale: 1.0, offset: 1.4 },
     { c0: "#ec4899", c1: "#f43f5e", glow: "rgba(236, 72, 153, 0.85)", freq: 2.25, speed: 2.9, scale: 1.14, offset: 2.6 },
     { c0: "#f97316", c1: "#facc15", glow: "rgba(250, 204, 21, 0.78)", freq: 2.8, speed: -3.3, scale: 0.9, offset: 3.9 },
     { c0: "#10b981", c1: "#2dd4bf", glow: "rgba(45, 212, 191, 0.75)", freq: 3.4, speed: 3.8, scale: 0.78, offset: 5.1 },
-  ] as const;
-
-  const DICTATION_WAVE_SPECS = [
-    { c0: "#e9d5ff", c1: "#c4b5fd", glow: "rgba(233, 213, 255, 0.85)", freq: 1.35, speed: 1.9, scale: 0.92, offset: 0.2 },
-    { c0: "#67e8f9", c1: "#38bdf8", glow: "rgba(103, 232, 249, 0.9)", freq: 1.85, speed: -2.4, scale: 1.0, offset: 1.4 },
-    { c0: "#fbcfe8", c1: "#f472b6", glow: "rgba(249, 168, 212, 0.9)", freq: 2.25, speed: 2.9, scale: 1.12, offset: 2.6 },
-    { c0: "#fef08a", c1: "#fde047", glow: "rgba(254, 240, 138, 0.85)", freq: 2.8, speed: -3.3, scale: 0.88, offset: 3.9 },
-    { c0: "#a7f3d0", c1: "#ffffff", glow: "rgba(255, 255, 255, 0.9)", freq: 3.4, speed: 3.8, scale: 0.8, offset: 5.1 },
   ] as const;
 
   const drawWaveFrame = (nowMs: number) => {
@@ -1605,6 +1654,7 @@ export function createNativeComposerOverlay(actions: {
 
     const isMuted = waveMode === "muted";
     const isConnecting = waveMode === "connecting";
+    const lightSurface = isLightColor(colors.surface1);
 
     const goalVol = isMuted ? 0 : isConnecting ? 0.14 : targetVolume;
     displayVolume = stepWaveEnvelope(displayVolume, goalVol, dt);
@@ -1667,13 +1717,14 @@ export function createNativeComposerOverlay(actions: {
         midY,
         haloRadius,
       );
-      if (waveVariant === "voice") {
+      if (lightSurface) {
+        halo.addColorStop(0, `rgba(124, 58, 237, ${(0.04 + displayVolume * 0.1).toFixed(3)})`);
+        halo.addColorStop(0.55, `rgba(6, 182, 212, ${(0.02 + displayVolume * 0.07).toFixed(3)})`);
+        halo.addColorStop(1, "rgba(6, 182, 212, 0)");
+      } else {
         halo.addColorStop(0, `rgba(236, 72, 153, ${(0.05 + displayVolume * 0.18).toFixed(3)})`);
         halo.addColorStop(0.55, `rgba(56, 189, 248, ${(0.03 + displayVolume * 0.11).toFixed(3)})`);
-        halo.addColorStop(1, "rgba(0, 0, 0, 0)");
-      } else {
-        halo.addColorStop(0, `rgba(255, 255, 255, ${(0.08 + displayVolume * 0.18).toFixed(3)})`);
-        halo.addColorStop(1, "rgba(255, 255, 255, 0)");
+        halo.addColorStop(1, "rgba(56, 189, 248, 0)");
       }
       ctx.fillStyle = halo;
       ctx.beginPath();
@@ -1686,11 +1737,11 @@ export function createNativeComposerOverlay(actions: {
       ctx.restore();
     }
 
-    const specs = waveVariant === "voice" ? VOICE_WAVE_SPECS : DICTATION_WAVE_SPECS;
+    const specs = AURORA_WAVE_SPECS;
     const steps = Math.max(48, Math.round(waveWidth / 2.6));
 
     ctx.save();
-    ctx.globalCompositeOperation = "lighter";
+    ctx.globalCompositeOperation = lightSurface ? "source-over" : "lighter";
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
@@ -1704,17 +1755,21 @@ export function createNativeComposerOverlay(actions: {
       const amp = (idleBreath + energy * maxAmp * spec.scale) * (isMuted ? 0.2 : 1);
       const phase = wavePhase * spec.speed + spec.offset;
 
+      // Fade to transparent SAME hue (never rgba(0,0,0,0)) so outer wave tips stay clean without dark smudges.
+      const edgeTransparent = hexToRgba(spec.c0, 0);
       const grad = ctx.createLinearGradient(0, midY, waveWidth, midY);
-      grad.addColorStop(0, "rgba(0,0,0,0)");
+      grad.addColorStop(0, edgeTransparent);
       grad.addColorStop(0.18, spec.c0);
       grad.addColorStop(0.5, spec.c1);
       grad.addColorStop(0.82, spec.c0);
-      grad.addColorStop(1, "rgba(0,0,0,0)");
+      grad.addColorStop(1, edgeTransparent);
 
       // Translucent symmetric aurora ribbon fill
       if (energy > 0.03) {
         ctx.save();
-        ctx.globalAlpha = Math.min(0.32, 0.07 + energy * 0.22);
+        ctx.globalAlpha = lightSurface
+          ? Math.min(0.22, 0.05 + energy * 0.16)
+          : Math.min(0.32, 0.07 + energy * 0.22);
         ctx.fillStyle = grad;
         ctx.beginPath();
         for (let s = 0; s <= steps; s += 1) {
@@ -1745,10 +1800,12 @@ export function createNativeComposerOverlay(actions: {
 
       // Luminous glowing wave stroke
       ctx.save();
-      ctx.globalAlpha = Math.min(1, 0.52 + energy * 0.48);
+      ctx.globalAlpha = lightSurface
+        ? Math.min(0.95, 0.62 + energy * 0.35)
+        : Math.min(1, 0.52 + energy * 0.48);
       ctx.strokeStyle = grad;
       ctx.shadowColor = spec.glow;
-      ctx.shadowBlur = 4 + energy * 12;
+      ctx.shadowBlur = lightSurface ? 2 + energy * 6 : 4 + energy * 12;
       ctx.lineWidth = 1.65 + energy * 1.35;
       ctx.beginPath();
       for (let s = 0; s <= steps; s += 1) {
@@ -1766,8 +1823,8 @@ export function createNativeComposerOverlay(actions: {
       ctx.restore();
     }
 
-    // Crisp prism white core thread when speaking strongly
-    if (displayVolume > 0.08 && !isMuted) {
+    // Crisp prism white core thread when speaking strongly on dark themes
+    if (!lightSurface && displayVolume > 0.08 && !isMuted) {
       ctx.save();
       ctx.globalAlpha = Math.min(0.75, displayVolume * 0.72);
       const coreGrad = ctx.createLinearGradient(0, midY, waveWidth, midY);
@@ -1827,12 +1884,10 @@ export function createNativeComposerOverlay(actions: {
   };
 
   const createWaveElement = (
-    variant: "voice" | "dictation",
     width: number,
     height: number,
   ): MinimalDomElement => {
     stopWaveLoop();
-    waveVariant = variant;
     waveWidth = width;
     waveHeight = height;
 
@@ -1936,7 +1991,7 @@ export function createNativeComposerOverlay(actions: {
     if (!rootEl) return;
 
     if (isDictation) {
-      const nextKey = `dictation:${snap.dictationStatus}`;
+      const nextKey = "dictation";
       currentMode = "dictation";
       if (!keydownAttached) {
         document?.addEventListener("keydown", onGlobalKeyDown, { capture: true });
@@ -1953,74 +2008,108 @@ export function createNativeComposerOverlay(actions: {
         rootEl.innerHTML = "";
         timerEl = null;
         previewEl = null;
+        dictationCenterEl = null;
+        dictationDotEl = null;
+        dictationRightEl = null;
+        dictationActionsMode = "";
+        voiceCenterEl = null;
         voiceCaptionEl = null;
+        voiceMuteBtnEl = null;
+        voiceStopBtnEl = null;
+        lastCaptionItemId = null;
 
-        rootEl.style.backgroundColor = colors.accent;
-        rootEl.style.border = "none";
-        rootEl.style.color = colors.accentForeground;
+        rootEl.style.backgroundColor = colors.surface1;
+        rootEl.style.border = `1px solid ${colors.border}`;
+        rootEl.style.color = colors.foreground;
+        rootEl.style.boxShadow = isLightColor(colors.surface1)
+          ? "0 6px 20px rgba(0,0,0,0.12)"
+          : "0 8px 28px rgba(0,0,0,0.28)";
 
-        // Left: Cancel (X) button — exact Paseo DictationOverlay tone="dim"
+        // Left: Cancel (X) button inside a symmetric 96px slot so the center wave+timer sits dead-center
+        const left = document!.createElement("div");
+        Object.assign(left.style, {
+          display: "flex",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "flex-start",
+          width: "96px",
+          flexShrink: "0",
+        });
         const cancelBtn = makeCircleButton({
           size: 44,
-          bg: "rgba(0, 0, 0, 0.16)",
-          color: colors.accentForeground,
+          bg: colors.surface0,
+          color: colors.foregroundMuted,
+          border: `1px solid ${colors.border}`,
           svg: SVG_X,
           title: "Cancel dictation (Esc)",
           onClick: actions.onCancelDictation,
         });
-        rootEl.appendChild(cancelBtn);
+        left.appendChild(cancelBtn);
+        rootEl.appendChild(left);
 
-        // Center: Colorful audio-reactive wave + tabular-nums timer + subtle live preview
-        const center = document!.createElement("div");
-        Object.assign(center.style, {
+        // Center: Seamless aurora wave + subtle recording indicator & timer + live scrolling preview
+        dictationCenterEl = document!.createElement("div");
+        Object.assign(dictationCenterEl.style, {
           flex: "1",
           minWidth: "0",
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: "2px",
-        });
-
-        const topRow = document!.createElement("div");
-        Object.assign(topRow.style, {
+          height: "100%",
           display: "flex",
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap: "12px",
+          gap: "14px",
         });
 
-        topRow.appendChild(createWaveElement("dictation", 140, 50));
+        dictationCenterEl.appendChild(createWaveElement(188, 68));
+
+        const statusCluster = document!.createElement("div");
+        Object.assign(statusCluster.style, {
+          display: "inline-flex",
+          flexDirection: "row",
+          alignItems: "center",
+          gap: "7px",
+          flexShrink: "0",
+        });
+
+        dictationDotEl = document!.createElement("span");
+        Object.assign(dictationDotEl.style, {
+          width: "6px",
+          height: "6px",
+          borderRadius: "9999px",
+          flexShrink: "0",
+          backgroundColor: colors.foregroundMuted,
+        });
+        statusCluster.appendChild(dictationDotEl);
 
         timerEl = document!.createElement("span");
         Object.assign(timerEl.style, {
-          fontSize: "17px",
-          fontWeight: "600",
+          fontSize: "14px",
+          fontWeight: "500",
           fontVariantNumeric: "tabular-nums",
-          color: colors.accentForeground,
+          letterSpacing: "0.02em",
+          color: colors.foreground,
         });
-        topRow.appendChild(timerEl);
-        center.appendChild(topRow);
+        statusCluster.appendChild(timerEl);
+        dictationCenterEl.appendChild(statusCluster);
 
         previewEl = document!.createElement("div");
         previewEl.setAttribute("class", "paseo-rt-scroll");
         Object.assign(previewEl.style, {
-          maxWidth: "100%",
+          flex: "1",
+          minWidth: "0",
           overflowX: "auto",
           overflowY: "hidden",
           whiteSpace: "nowrap",
-          fontSize: "12px",
-          opacity: "0.9",
-          color: colors.accentForeground,
+          fontSize: "13px",
+          color: colors.foregroundMuted,
           display: "none",
         });
-        center.appendChild(previewEl);
-        rootEl.appendChild(center);
+        dictationCenterEl.appendChild(previewEl);
+        rootEl.appendChild(dictationCenterEl);
 
-        // Right: Insert (Pencil) + Send (ArrowUp) — exact Paseo DictationOverlay actions
-        const right = document!.createElement("div");
-        Object.assign(right.style, {
+        // Right: Insert (Pencil) + Send (ArrowUp) container updated in place without restarting canvas
+        dictationRightEl = document!.createElement("div");
+        Object.assign(dictationRightEl.style, {
           display: "flex",
           flexDirection: "row",
           alignItems: "center",
@@ -2029,51 +2118,79 @@ export function createNativeComposerOverlay(actions: {
           width: "96px",
           flexShrink: "0",
         });
+        rootEl.appendChild(dictationRightEl);
+      }
 
-        if (snap.dictationStatus === "connecting" || snap.dictationStatus === "committing") {
+      const isBusy =
+        snap.dictationStatus === "connecting" || snap.dictationStatus === "committing";
+      const desiredActionsMode = isBusy ? "busy" : "ready";
+      if (dictationRightEl && dictationActionsMode !== desiredActionsMode) {
+        dictationActionsMode = desiredActionsMode;
+        dictationRightEl.innerHTML = "";
+        if (isBusy) {
           const spinWrap = document!.createElement("div");
           Object.assign(spinWrap.style, {
             width: "44px",
             height: "44px",
+            borderRadius: "9999px",
+            backgroundColor: colors.surface0,
+            border: `1px solid ${colors.border}`,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            color: colors.accentForeground,
+            color: colors.foregroundMuted,
           });
           const spinner = document!.createElement("div");
           spinner.setAttribute("class", "paseo-rt-spinner");
           spinWrap.appendChild(spinner);
-          right.appendChild(spinWrap);
+          dictationRightEl.appendChild(spinWrap);
         } else {
-          right.appendChild(
+          dictationRightEl.appendChild(
             makeCircleButton({
               size: 44,
-              bg: "rgba(255, 255, 255, 0.24)",
-              color: colors.accentForeground,
+              bg: colors.surface2,
+              color: colors.foreground,
+              border: `1px solid ${colors.border}`,
               svg: SVG_PENCIL,
               title: "Insert into composer (Enter)",
               onClick: () => actions.onAcceptDictation(false),
             }),
           );
-          right.appendChild(
+          dictationRightEl.appendChild(
             makeCircleButton({
               size: 44,
-              bg: colors.accentForeground,
-              color: colors.accent,
+              bg: colors.accent,
+              color: colors.accentForeground,
               svg: SVG_ARROW_UP,
               title: "Insert and send",
               onClick: () => actions.onAcceptDictation(true),
             }),
           );
         }
-        rootEl.appendChild(right);
+      }
 
-        if (snap.dictationStatus === "listening") {
+      if (snap.dictationStatus === "listening") {
+        if (durationInterval === null) {
           durationInterval = setInterval(() => {
             if (timerEl && lastSnapshot?.dictationStartedAt) {
               timerEl.textContent = formatDuration(lastSnapshot.dictationStartedAt);
             }
           }, 500);
+        }
+      } else if (durationInterval !== null) {
+        clearInterval(durationInterval);
+        durationInterval = null;
+      }
+
+      if (dictationDotEl) {
+        if (snap.dictationStatus === "listening") {
+          dictationDotEl.style.backgroundColor = "#ef4444";
+          dictationDotEl.style.boxShadow = "0 0 8px rgba(239, 68, 68, 0.55)";
+          dictationDotEl.style.animation = "paseo-rt-rec-dot 1.4s ease-in-out infinite";
+        } else {
+          dictationDotEl.style.backgroundColor = colors.foregroundMuted;
+          dictationDotEl.style.boxShadow = "none";
+          dictationDotEl.style.animation = "none";
         }
       }
 
@@ -2084,11 +2201,15 @@ export function createNativeComposerOverlay(actions: {
             : snap.dictationStatus === "committing"
               ? "Transcribing..."
               : formatDuration(snap.dictationStartedAt);
+        timerEl.style.color =
+          snap.dictationStatus === "listening" ? colors.foreground : colors.foregroundMuted;
       }
       if (previewEl) {
         if (snap.dictationPreview) {
           previewEl.textContent = snap.dictationPreview;
           previewEl.style.display = "block";
+          if (dictationCenterEl) dictationCenterEl.style.justifyContent = "flex-start";
+          setWaveSize(132, 68);
           if (previewEl.scrollWidth > previewEl.clientWidth + 2) {
             previewEl.scrollLeft = previewEl.scrollWidth;
             const leftFade = "linear-gradient(to right, transparent 0%, #000 10%, #000 100%)";
@@ -2101,6 +2222,8 @@ export function createNativeComposerOverlay(actions: {
         } else {
           previewEl.textContent = "";
           previewEl.style.display = "none";
+          if (dictationCenterEl) dictationCenterEl.style.justifyContent = "center";
+          setWaveSize(188, 68);
         }
       }
 
@@ -2128,6 +2251,10 @@ export function createNativeComposerOverlay(actions: {
         rootEl.innerHTML = "";
         timerEl = null;
         previewEl = null;
+        dictationCenterEl = null;
+        dictationDotEl = null;
+        dictationRightEl = null;
+        dictationActionsMode = "";
         voiceCenterEl = null;
         voiceCaptionEl = null;
         voiceMuteBtnEl = null;
@@ -2137,6 +2264,9 @@ export function createNativeComposerOverlay(actions: {
         rootEl.style.backgroundColor = colors.surface1;
         rootEl.style.border = `1px solid ${colors.border}`;
         rootEl.style.color = colors.foreground;
+        rootEl.style.boxShadow = isLightColor(colors.surface1)
+          ? "0 6px 20px rgba(0,0,0,0.12)"
+          : "0 8px 28px rgba(0,0,0,0.28)";
 
         // Center: Borderless 60fps audio-reactive aurora wave + auto-scrolling live caption
         voiceCenterEl = document!.createElement("div");
@@ -2151,7 +2281,7 @@ export function createNativeComposerOverlay(actions: {
           gap: "12px",
         });
 
-        voiceCenterEl.appendChild(createWaveElement("voice", 260, 76));
+        voiceCenterEl.appendChild(createWaveElement(260, 76));
 
         voiceCaptionEl = document!.createElement("div");
         voiceCaptionEl.setAttribute("class", "paseo-rt-scroll");
@@ -2315,11 +2445,18 @@ export function createNativeComposerOverlay(actions: {
       rootEl.innerHTML = "";
       timerEl = null;
       previewEl = null;
+      dictationCenterEl = null;
+      dictationDotEl = null;
+      dictationRightEl = null;
+      dictationActionsMode = "";
       voiceCaptionEl = null;
 
       rootEl.style.backgroundColor = colors.surface1;
       rootEl.style.border = `1px solid ${colors.border}`;
       rootEl.style.color = colors.foreground;
+      rootEl.style.boxShadow = isLightColor(colors.surface1)
+        ? "0 6px 20px rgba(0,0,0,0.12)"
+        : "0 8px 28px rgba(0,0,0,0.28)";
 
       const msg = document!.createElement("div");
       Object.assign(msg.style, {
@@ -2387,11 +2524,18 @@ export function createNativeComposerOverlay(actions: {
     rootEl.innerHTML = "";
     timerEl = null;
     previewEl = null;
+    dictationCenterEl = null;
+    dictationDotEl = null;
+    dictationRightEl = null;
+    dictationActionsMode = "";
     voiceCaptionEl = null;
 
     rootEl.style.backgroundColor = colors.surface1;
     rootEl.style.border = `1px solid ${colors.statusDanger}`;
     rootEl.style.color = colors.foreground;
+    rootEl.style.boxShadow = isLightColor(colors.surface1)
+      ? "0 6px 20px rgba(0,0,0,0.12)"
+      : "0 8px 28px rgba(0,0,0,0.28)";
 
     const msg = document!.createElement("div");
     Object.assign(msg.style, {
