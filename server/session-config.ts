@@ -196,6 +196,50 @@ function buildTurnDetection(settings: RealtimeSettingsValues): Record<string, un
   };
 }
 
+function isNewGenTranscribeModel(model: string): boolean {
+  return /^gpt-(?:live-)?transcribe(?:$|-)/i.test(model.trim());
+}
+
+function isLiveTranscribeModel(model: string): boolean {
+  return /^gpt-live-transcribe(?:$|-)/i.test(model.trim());
+}
+
+function parseLanguageCodes(raw: string): string[] {
+  const seen = new Set<string>();
+  for (const part of raw.split(/[\s,;]+/)) {
+    const code = part.trim();
+    if (code) seen.add(code);
+  }
+  return Array.from(seen);
+}
+
+function buildNoiseReduction(
+  mode: RealtimeSettingsValues["noiseReduction"],
+): { type: "near_field" | "far_field" } | null {
+  if (mode === "off") return null;
+  return { type: mode };
+}
+
+function buildTranscriptionConfig(
+  model: string,
+  settings: RealtimeSettingsValues,
+): Record<string, unknown> {
+  const transcription: Record<string, unknown> = { model };
+  const codes = parseLanguageCodes(settings.language);
+  if (codes.length > 0) {
+    if (isNewGenTranscribeModel(model)) {
+      transcription.languages = codes;
+    } else {
+      transcription.language = codes[0];
+    }
+  }
+  const prompt = settings.transcriptionPrompt.trim();
+  if (prompt.length > 0) {
+    transcription.prompt = prompt;
+  }
+  return transcription;
+}
+
 export function buildRealtimeSessionConfig(input: {
   settings: RealtimeSettingsValues;
   transport: "webrtc" | "websocket";
@@ -203,16 +247,15 @@ export function buildRealtimeSessionConfig(input: {
   tools: RealtimeToolDefinition[];
 }): Record<string, unknown> {
   const { settings, transport, contextBriefing, tools } = input;
-  const transcription: Record<string, unknown> = {
-    model: settings.transcriptionModel,
-  };
-  if (settings.language.trim().length > 0) {
-    transcription.language = settings.language.trim();
-  }
+  // gpt-live-transcribe rejects VAD (turn_detection), so map to gpt-transcribe inside full-duplex voice calls.
+  const realtimeTranscriptionModel = isLiveTranscribeModel(settings.transcriptionModel)
+    ? "gpt-transcribe"
+    : settings.transcriptionModel;
 
   const audioInput: Record<string, unknown> = {
     turn_detection: buildTurnDetection(settings),
-    transcription,
+    noise_reduction: buildNoiseReduction(settings.noiseReduction),
+    transcription: buildTranscriptionConfig(realtimeTranscriptionModel, settings),
   };
   const audioOutput: Record<string, unknown> = {
     voice: settings.voice,
@@ -240,16 +283,13 @@ export function buildDictationSessionConfig(input: {
   transport: "webrtc" | "websocket";
 }): Record<string, unknown> {
   const { settings, transport } = input;
-  const transcription: Record<string, unknown> = {
-    model: settings.transcriptionModel,
-  };
-  if (settings.language.trim().length > 0) {
-    transcription.language = settings.language.trim();
-  }
+  const disableVad =
+    transport === "websocket" || isLiveTranscribeModel(settings.transcriptionModel);
 
   const audioInput: Record<string, unknown> = {
-    transcription,
-    turn_detection: transport === "websocket" ? null : buildTurnDetection(settings),
+    noise_reduction: buildNoiseReduction(settings.noiseReduction),
+    transcription: buildTranscriptionConfig(settings.transcriptionModel, settings),
+    turn_detection: disableVad ? null : buildTurnDetection(settings),
   };
 
   if (transport === "websocket") {

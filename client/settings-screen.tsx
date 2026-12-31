@@ -25,10 +25,14 @@ import {
 } from "../shared/credentials";
 import {
   DEFAULT_REALTIME_SETTINGS,
+  REALTIME_MODEL_PRESETS,
   realtimeSettings,
+  TRANSCRIPTION_MODEL_PRESETS,
   VOICE_PRESETS,
   type RealtimeSettingsValues,
 } from "../shared/settings";
+
+const CUSTOM_MODEL_SENTINEL = "__custom__";
 import type { VoiceController } from "./voice-store";
 
 export function createSettingsScreen(controller: VoiceController) {
@@ -52,6 +56,8 @@ export function createSettingsScreen(controller: VoiceController) {
     const [idleMinutesText, setIdleMinutesText] = useState(
       String(DEFAULT_REALTIME_SETTINGS.idleTimeoutMinutes),
     );
+    const [customRealtimeMode, setCustomRealtimeMode] = useState(false);
+    const [customTranscribeMode, setCustomTranscribeMode] = useState(false);
     const [dirty, setDirty] = useState(false);
 
     const settingsRevision = settings.status === "ready" ? settings.revision : null;
@@ -133,6 +139,15 @@ export function createSettingsScreen(controller: VoiceController) {
     const fontBase = theme.fontSize?.base ?? 14;
     const ready = settings.status === "ready";
     const activeValues = ready ? settings.values : DEFAULT_REALTIME_SETTINGS;
+
+    const isPresetRealtimeModel = REALTIME_MODEL_PRESETS.some(
+      (p) => p.value === activeValues.model,
+    );
+    const isPresetTranscriptionModel = TRANSCRIPTION_MODEL_PRESETS.some(
+      (p) => p.value === activeValues.transcriptionModel,
+    );
+    const showCustomRealtimeInput = customRealtimeMode || !isPresetRealtimeModel;
+    const showCustomTranscribeInput = customTranscribeMode || !isPresetTranscriptionModel;
 
     const credHint = credQuery.data?.configured
       ? credQuery.data.source === "saved"
@@ -251,54 +266,103 @@ export function createSettingsScreen(controller: VoiceController) {
               />
             </SettingsRow>
 
-            <SettingsRow label="Realtime model" hint="GA Realtime model ID (default: gpt-realtime)">
-              <TextInput
-                value={draft.model}
-                onChangeText={(text) => {
-                  setDirty(true);
-                  setDraft((prev) => ({ ...prev, model: text }));
-                }}
-                placeholder="gpt-realtime"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={{
-                  minWidth: 200,
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface1,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  fontSize: fontSm,
-                }}
-              />
-            </SettingsRow>
+            <SettingsSelect
+              label="Realtime model (Voice Mode)"
+              hint="End-to-end speech-to-speech model for live voice calls. Saves immediately."
+              value={showCustomRealtimeInput ? CUSTOM_MODEL_SENTINEL : activeValues.model}
+              disabled={!ready || settings.saving}
+              options={[
+                ...REALTIME_MODEL_PRESETS.map((p) => ({ label: p.label, value: p.value })),
+                { label: "Custom model ID...", value: CUSTOM_MODEL_SENTINEL },
+              ]}
+              onValueChange={(value) => {
+                if (value === CUSTOM_MODEL_SENTINEL) {
+                  setCustomRealtimeMode(true);
+                } else {
+                  setCustomRealtimeMode(false);
+                  void saveImmediate({ model: value });
+                }
+              }}
+            />
 
-            <SettingsRow
-              label="Transcription model"
-              hint="Used for streaming dictation & voice-call input transcription"
-            >
-              <TextInput
-                value={draft.transcriptionModel}
-                onChangeText={(text) => {
-                  setDirty(true);
-                  setDraft((prev) => ({ ...prev, transcriptionModel: text }));
-                }}
-                placeholder="gpt-4o-mini-transcribe"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={{
-                  minWidth: 200,
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface1,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  fontSize: fontSm,
-                }}
-              />
-            </SettingsRow>
+            {showCustomRealtimeInput ? (
+              <SettingsRow
+                label="Custom Realtime model ID"
+                hint="Enter any OpenAI Realtime GA model snapshot ID, then click Save Changes below."
+              >
+                <TextInput
+                  value={draft.model}
+                  onChangeText={(text) => {
+                    setDirty(true);
+                    setDraft((prev) => ({ ...prev, model: text }));
+                  }}
+                  placeholder="gpt-realtime-2.1"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    minWidth: 220,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface1,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    borderRadius: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    fontSize: fontSm,
+                  }}
+                />
+              </SettingsRow>
+            ) : null}
+
+            <SettingsSelect
+              label="Transcription model (Listening / Dictation)"
+              hint="Used for Mic dictation and live user captions. gpt-transcribe gives flagship accuracy; gpt-live-transcribe streams word-by-word (auto-maps to gpt-transcribe inside VAD voice calls). Saves immediately."
+              value={
+                showCustomTranscribeInput
+                  ? CUSTOM_MODEL_SENTINEL
+                  : activeValues.transcriptionModel
+              }
+              disabled={!ready || settings.saving}
+              options={[
+                ...TRANSCRIPTION_MODEL_PRESETS.map((p) => ({ label: p.label, value: p.value })),
+                { label: "Custom model ID...", value: CUSTOM_MODEL_SENTINEL },
+              ]}
+              onValueChange={(value) => {
+                if (value === CUSTOM_MODEL_SENTINEL) {
+                  setCustomTranscribeMode(true);
+                } else {
+                  setCustomTranscribeMode(false);
+                  void saveImmediate({ transcriptionModel: value });
+                }
+              }}
+            />
+
+            {showCustomTranscribeInput ? (
+              <SettingsRow
+                label="Custom Transcription model ID"
+                hint="Enter any OpenAI transcription model ID, then click Save Changes below."
+              >
+                <TextInput
+                  value={draft.transcriptionModel}
+                  onChangeText={(text) => {
+                    setDirty(true);
+                    setDraft((prev) => ({ ...prev, transcriptionModel: text }));
+                  }}
+                  placeholder="gpt-transcribe"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    minWidth: 220,
+                    color: theme.colors.foreground,
+                    backgroundColor: theme.colors.surface1,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    borderRadius: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    fontSize: fontSm,
+                  }}
+                />
+              </SettingsRow>
+            ) : null}
 
             <SettingsSelect
               label="Voice"
@@ -354,17 +418,33 @@ export function createSettingsScreen(controller: VoiceController) {
               onValueChange={(value) => void saveImmediate({ wsHalfDuplexGuard: value })}
             />
 
-            <SettingsRow label="Language hint" hint="Optional ISO code (e.g. zh, en). Leave blank for auto.">
+            <SettingsSelect
+              label="Input noise reduction"
+              hint="Server-side noise suppression before transcription and VAD."
+              value={activeValues.noiseReduction}
+              disabled={!ready || settings.saving}
+              options={[
+                { label: "Near-field (headset / laptop mic, recommended)", value: "near_field" },
+                { label: "Far-field (room / desk speakerphone)", value: "far_field" },
+                { label: "Off", value: "off" },
+              ]}
+              onValueChange={(value) => void saveImmediate({ noiseReduction: value })}
+            />
+
+            <SettingsRow
+              label="Language hint"
+              hint="Optional ISO codes (e.g. zh, en for bilingual gpt-transcribe). Leave blank for auto."
+            >
               <TextInput
                 value={draft.language}
                 onChangeText={(text) => {
                   setDirty(true);
                   setDraft((prev) => ({ ...prev, language: text }));
                 }}
-                placeholder="auto"
+                placeholder="auto (or zh, en)"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={{
-                  minWidth: 100,
+                  minWidth: 130,
                   color: theme.colors.foreground,
                   backgroundColor: theme.colors.surface1,
                   borderWidth: 1,
@@ -376,6 +456,36 @@ export function createSettingsScreen(controller: VoiceController) {
                 }}
               />
             </SettingsRow>
+
+            <View style={{ padding: 12, gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: fontBase, fontWeight: "500" }}>
+                Transcription vocabulary / prompt hint
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSm }}>
+                Optional domain context sent to gpt-transcribe / gpt-live-transcribe to improve technical terms and CN/EN code-switching accuracy.
+              </Text>
+              <TextInput
+                multiline
+                value={draft.transcriptionPrompt}
+                onChangeText={(text) => {
+                  setDirty(true);
+                  setDraft((prev) => ({ ...prev, transcriptionPrompt: text }));
+                }}
+                placeholder="e.g. 中英文混合编程讨论，保留 Paseo、TypeScript、WebRTC、GitHub、API 等英文术语"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  minHeight: 58,
+                  textAlignVertical: "top",
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  borderRadius: 8,
+                  padding: 10,
+                  fontSize: fontSm,
+                }}
+              />
+            </View>
 
             <SettingsRow
               label="Idle auto-disconnect (minutes)"

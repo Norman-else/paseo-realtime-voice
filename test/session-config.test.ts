@@ -43,14 +43,16 @@ describe("normalizeRealtimeEndpoints", () => {
 });
 
 describe("buildRealtimeSessionConfig", () => {
-  test("builds GA WebRTC realtime payload without PCM format overrides", () => {
+  test("builds GA WebRTC realtime payload using gpt-transcribe with languages array, prompt, and near_field noise reduction", () => {
     const payload = buildRealtimeSessionConfig({
       settings: {
         ...DEFAULT_REALTIME_SETTINGS,
-        model: "gpt-realtime",
+        model: "gpt-realtime-2.1",
         voice: "marin",
         vadMode: "semantic_vad",
-        language: "zh",
+        language: "zh, en",
+        transcriptionPrompt: "Keep Paseo, WebRTC, and TypeScript intact.",
+        noiseReduction: "near_field",
         customInstructions: "Always answer in concise Chinese.",
       },
       transport: "webrtc",
@@ -66,17 +68,38 @@ describe("buildRealtimeSessionConfig", () => {
     }) as Record<string, any>;
 
     assert.equal(payload.type, "realtime");
-    assert.equal(payload.model, "gpt-realtime");
+    assert.equal(payload.model, "gpt-realtime-2.1");
     assert.match(payload.instructions, /Fix auth/);
     assert.match(payload.instructions, /Always answer in concise Chinese\./);
     assert.deepEqual(payload.audio.input.turn_detection, { type: "semantic_vad" });
+    assert.deepEqual(payload.audio.input.noise_reduction, { type: "near_field" });
     assert.deepEqual(payload.audio.input.transcription, {
-      model: "gpt-4o-mini-transcribe",
-      language: "zh",
+      model: "gpt-transcribe",
+      languages: ["zh", "en"],
+      prompt: "Keep Paseo, WebRTC, and TypeScript intact.",
     });
     assert.equal(payload.audio.input.format, undefined);
     assert.deepEqual(payload.audio.output, { voice: "marin" });
     assert.equal(payload.tools.length, 1);
+  });
+
+  test("maps gpt-live-transcribe to gpt-transcribe inside realtime voice sessions to stay compatible with VAD", () => {
+    const payload = buildRealtimeSessionConfig({
+      settings: {
+        ...DEFAULT_REALTIME_SETTINGS,
+        transcriptionModel: "gpt-live-transcribe",
+        language: "zh, en",
+        noiseReduction: "off",
+      },
+      transport: "webrtc",
+      contextBriefing: "Host: MacBook Pro",
+      tools: [],
+    }) as Record<string, any>;
+
+    assert.equal(payload.audio.input.transcription.model, "gpt-transcribe");
+    assert.deepEqual(payload.audio.input.transcription.languages, ["zh", "en"]);
+    assert.equal(payload.audio.input.transcription.language, undefined);
+    assert.equal(payload.audio.input.noise_reduction, null);
   });
 
   test("builds GA WebSocket payload with 24kHz PCM format and server_vad", () => {
@@ -99,22 +122,43 @@ describe("buildRealtimeSessionConfig", () => {
     assert.equal(payload.audio.input.turn_detection.interrupt_response, true);
   });
 
-  test("builds GA transcription session payload for WebRTC and WebSocket dictation", () => {
-    const webrtcCfg = buildDictationSessionConfig({
+  test("builds GA transcription session payload for gpt-live-transcribe, gpt-transcribe, and legacy models", () => {
+    const liveWebrtcCfg = buildDictationSessionConfig({
       settings: {
         ...DEFAULT_REALTIME_SETTINGS,
-        transcriptionModel: "gpt-4o-transcribe",
-        language: "en",
+        transcriptionModel: "gpt-live-transcribe",
+        language: "zh, en",
+        transcriptionPrompt: "Paseo coding prompt",
+        noiseReduction: "far_field",
       },
       transport: "webrtc",
     }) as Record<string, any>;
 
-    assert.equal(webrtcCfg.type, "transcription");
-    assert.deepEqual(webrtcCfg.audio.input.transcription, {
+    assert.equal(liveWebrtcCfg.type, "transcription");
+    assert.deepEqual(liveWebrtcCfg.audio.input.transcription, {
+      model: "gpt-live-transcribe",
+      languages: ["zh", "en"],
+      prompt: "Paseo coding prompt",
+    });
+    assert.equal(liveWebrtcCfg.audio.input.turn_detection, null, "gpt-live-transcribe must disable VAD even on WebRTC");
+    assert.deepEqual(liveWebrtcCfg.audio.input.noise_reduction, { type: "far_field" });
+    assert.equal(liveWebrtcCfg.audio.input.format, undefined);
+
+    const legacyWebrtcCfg = buildDictationSessionConfig({
+      settings: {
+        ...DEFAULT_REALTIME_SETTINGS,
+        transcriptionModel: "gpt-4o-transcribe",
+        language: "en, zh",
+      },
+      transport: "webrtc",
+    }) as Record<string, any>;
+
+    assert.equal(legacyWebrtcCfg.type, "transcription");
+    assert.deepEqual(legacyWebrtcCfg.audio.input.transcription, {
       model: "gpt-4o-transcribe",
       language: "en",
     });
-    assert.equal(webrtcCfg.audio.input.format, undefined);
+    assert.equal(legacyWebrtcCfg.audio.input.transcription.languages, undefined);
 
     const wsCfg = buildDictationSessionConfig({
       settings: DEFAULT_REALTIME_SETTINGS,
@@ -123,6 +167,7 @@ describe("buildRealtimeSessionConfig", () => {
     assert.equal(wsCfg.type, "transcription");
     assert.deepEqual(wsCfg.audio.input.format, { type: "audio/pcm", rate: 24000 });
     assert.equal(wsCfg.audio.input.turn_detection, null);
+    assert.equal(wsCfg.audio.input.transcription.model, "gpt-transcribe");
   });
 });
 
