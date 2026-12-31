@@ -1225,12 +1225,12 @@ function ensureOverlayStyles() {
     .paseo-rt-btn:hover { filter: brightness(1.08); }
     .paseo-rt-btn:active { transform: scale(0.95); }
     .paseo-rt-spinner {
-      width: 20px;
-      height: 20px;
+      width: 18px;
+      height: 18px;
       border-radius: 9999px;
-      border: 2.5px solid rgba(255,255,255,0.28);
+      border: 2px solid rgba(255,255,255,0.32);
       border-top-color: currentColor;
-      animation: paseo-rt-spin 750ms linear infinite;
+      animation: paseo-rt-spin 700ms linear infinite;
     }
     .paseo-rt-scroll {
       scrollbar-width: none;
@@ -1318,13 +1318,15 @@ export function createNativeComposerOverlay(actions: {
   let previewEl: MinimalDomElement | null = null;
   let voiceCenterEl: MinimalDomElement | null = null;
   let voiceCaptionEl: MinimalDomElement | null = null;
+  let voiceMuteBtnEl: MinimalDomElement | null = null;
+  let voiceStopBtnEl: MinimalDomElement | null = null;
   let lastCaptionItemId: string | null = null;
   let waveCanvasEl: MinimalCanvasElement | null = null;
   let waveCtx: MinimalCanvas2dContext | null = null;
   let waveVariant: "voice" | "dictation" = "voice";
   let waveWidth = 180;
-  let waveHeight = 52;
-  let waveMuted = false;
+  let waveHeight = 76;
+  let waveMode: "live" | "connecting" | "muted" = "live";
   let waveRafId: number | null = null;
   let waveTimerId: ReturnType<typeof setInterval> | null = null;
   let waveLastFrameMs = 0;
@@ -1427,6 +1429,8 @@ export function createNativeComposerOverlay(actions: {
     previewEl = null;
     voiceCenterEl = null;
     voiceCaptionEl = null;
+    voiceMuteBtnEl = null;
+    voiceStopBtnEl = null;
     lastCaptionItemId = null;
     currentMode = "none";
     renderedKey = "";
@@ -1483,14 +1487,20 @@ export function createNativeComposerOverlay(actions: {
     const dt = waveLastFrameMs > 0 ? Math.min(0.05, Math.max(0.008, (nowMs - waveLastFrameMs) / 1000)) : 0.016;
     waveLastFrameMs = nowMs;
 
-    const goalVol = waveMuted ? 0 : targetVolume;
+    const isMuted = waveMode === "muted";
+    const isConnecting = waveMode === "connecting";
+
+    const goalVol = isMuted ? 0 : isConnecting ? 0.14 : targetVolume;
     displayVolume = stepWaveEnvelope(displayVolume, goalVol, dt);
     for (let i = 0; i < WAVE_BAND_COUNT; i += 1) {
-      const goalBand = waveMuted ? 0 : targetBands[i];
+      const connectPulse = isConnecting
+        ? 0.12 + 0.1 * Math.sin(wavePhase * 1.9 + i * 1.05)
+        : targetBands[i];
+      const goalBand = isMuted ? 0 : connectPulse;
       displayBands[i] = stepWaveEnvelope(displayBands[i], goalBand, dt);
     }
 
-    const speedBoost = waveMuted ? 0.15 : 0.48 + displayVolume * 2.3;
+    const speedBoost = isMuted ? 0.15 : isConnecting ? 1.15 : 0.48 + displayVolume * 2.3;
     wavePhase += dt * speedBoost;
 
     const dpr = Math.min(2, window?.devicePixelRatio ?? 1);
@@ -1509,16 +1519,21 @@ export function createNativeComposerOverlay(actions: {
     // Keep max vertical excursion + shadowBlur comfortably inside canvas bounds (zero edge clipping).
     const maxAmp = waveHeight * 0.25;
 
-    if (waveMuted && displayVolume < 0.01) {
+    if (isMuted && displayVolume < 0.01) {
       ctx.save();
       ctx.globalCompositeOperation = "source-over";
-      ctx.globalAlpha = 0.45;
-      ctx.strokeStyle = colors.foregroundMuted;
-      ctx.lineWidth = 2;
+      const muteGrad = ctx.createLinearGradient(0, midY, waveWidth, midY);
+      muteGrad.addColorStop(0, "rgba(156,163,175,0)");
+      muteGrad.addColorStop(0.25, "rgba(156,163,175,0.42)");
+      muteGrad.addColorStop(0.5, "rgba(156,163,175,0.58)");
+      muteGrad.addColorStop(0.75, "rgba(156,163,175,0.42)");
+      muteGrad.addColorStop(1, "rgba(156,163,175,0)");
+      ctx.strokeStyle = muteGrad;
+      ctx.lineWidth = 1.6;
       ctx.lineCap = "round";
       ctx.beginPath();
-      ctx.moveTo(12, midY);
-      ctx.lineTo(waveWidth - 12, midY);
+      ctx.moveTo(14, midY);
+      ctx.lineTo(waveWidth - 14, midY);
       ctx.stroke();
       ctx.restore();
       return;
@@ -1567,8 +1582,10 @@ export function createNativeComposerOverlay(actions: {
       const spec = specs[i];
       const bandEnergy = displayBands[i] ?? displayVolume;
       const energy = Math.min(1, displayVolume * 0.48 + bandEnergy * 0.56);
-      const idleBreath = 1.45 + 0.65 * Math.sin(wavePhase * 1.1 + spec.offset);
-      const amp = (idleBreath + energy * maxAmp * spec.scale) * (waveMuted ? 0.2 : 1);
+      const idleBreath = isConnecting
+        ? 3.2 + 2.2 * Math.sin(wavePhase * 1.6 + spec.offset)
+        : 1.45 + 0.65 * Math.sin(wavePhase * 1.1 + spec.offset);
+      const amp = (idleBreath + energy * maxAmp * spec.scale) * (isMuted ? 0.2 : 1);
       const phase = wavePhase * spec.speed + spec.offset;
 
       const grad = ctx.createLinearGradient(0, midY, waveWidth, midY);
@@ -1634,7 +1651,7 @@ export function createNativeComposerOverlay(actions: {
     }
 
     // Crisp prism white core thread when speaking strongly
-    if (displayVolume > 0.08 && !waveMuted) {
+    if (displayVolume > 0.08 && !isMuted) {
       ctx.save();
       ctx.globalAlpha = Math.min(0.75, displayVolume * 0.72);
       const coreGrad = ctx.createLinearGradient(0, midY, waveWidth, midY);
@@ -1971,7 +1988,7 @@ export function createNativeComposerOverlay(actions: {
         }
       }
 
-      waveMuted = snap.dictationStatus !== "listening";
+      waveMode = snap.dictationStatus === "listening" ? "live" : "connecting";
       return;
     }
 
@@ -1986,7 +2003,7 @@ export function createNativeComposerOverlay(actions: {
     }
 
     if (isVoice) {
-      const nextKey = `voice:${snap.callStatus}:${snap.muted}`;
+      const nextKey = "voice";
       currentMode = "voice";
 
       if (renderedKey !== nextKey) {
@@ -1997,6 +2014,8 @@ export function createNativeComposerOverlay(actions: {
         previewEl = null;
         voiceCenterEl = null;
         voiceCaptionEl = null;
+        voiceMuteBtnEl = null;
+        voiceStopBtnEl = null;
         lastCaptionItemId = null;
 
         rootEl.style.backgroundColor = colors.surface1;
@@ -2016,7 +2035,7 @@ export function createNativeComposerOverlay(actions: {
           gap: "12px",
         });
 
-        voiceCenterEl.appendChild(createWaveElement("voice", 240, 76));
+        voiceCenterEl.appendChild(createWaveElement("voice", 260, 76));
 
         voiceCaptionEl = document!.createElement("div");
         voiceCaptionEl.setAttribute("class", "paseo-rt-scroll");
@@ -2066,36 +2085,55 @@ export function createNativeComposerOverlay(actions: {
           }),
         );
 
-        const muteBtn = makeCircleButton({
+        voiceMuteBtnEl = makeCircleButton({
           size: 44,
-          bg: snap.muted ? "#dc2626" : colors.surface0,
-          color: snap.muted ? "#ffffff" : colors.foreground,
-          border: `1px solid ${snap.muted ? "#991b1b" : colors.border}`,
-          svg: snap.muted ? SVG_MIC_OFF : SVG_MIC,
-          title: snap.muted ? "Unmute" : "Mute",
+          bg: colors.surface0,
+          color: colors.foreground,
+          border: `1px solid ${colors.border}`,
+          svg: SVG_MIC,
+          title: "Mute",
           onClick: actions.onToggleMute,
         });
-        if (snap.callStatus === "connecting") {
-          muteBtn.style.opacity = "0.5";
-          muteBtn.disabled = true;
-        }
-        right.appendChild(muteBtn);
+        right.appendChild(voiceMuteBtnEl);
 
-        const stopBtn = makeCircleButton({
+        voiceStopBtnEl = makeCircleButton({
           size: 44,
           bg: "#dc2626",
           color: "#ffffff",
           border: "1px solid #991b1b",
-          svg:
-            snap.callStatus === "connecting"
-              ? `<div class="paseo-rt-spinner"></div>`
-              : SVG_STOP_SQUARE,
+          svg: SVG_STOP_SQUARE,
           title: "End voice call",
           onClick: actions.onStopCall,
         });
-        right.appendChild(stopBtn);
+        right.appendChild(voiceStopBtnEl);
 
         rootEl.appendChild(right);
+      }
+
+      if (voiceMuteBtnEl) {
+        const connecting = snap.callStatus === "connecting";
+        voiceMuteBtnEl.style.backgroundColor = snap.muted ? "#dc2626" : colors.surface0;
+        voiceMuteBtnEl.style.color = snap.muted ? "#ffffff" : colors.foreground;
+        voiceMuteBtnEl.style.border = `1px solid ${snap.muted ? "#991b1b" : colors.border}`;
+        voiceMuteBtnEl.style.opacity = connecting ? "0.45" : "1";
+        voiceMuteBtnEl.disabled = connecting;
+        const desiredMuteSvg = snap.muted ? SVG_MIC_OFF : SVG_MIC;
+        if (voiceMuteBtnEl.innerHTML !== desiredMuteSvg) {
+          voiceMuteBtnEl.innerHTML = desiredMuteSvg;
+        }
+        const muteTitle = snap.muted ? "Unmute" : "Mute";
+        voiceMuteBtnEl.title = muteTitle;
+        voiceMuteBtnEl.setAttribute("aria-label", muteTitle);
+      }
+
+      if (voiceStopBtnEl) {
+        const desiredStopSvg =
+          snap.callStatus === "connecting"
+            ? `<div class="paseo-rt-spinner"></div>`
+            : SVG_STOP_SQUARE;
+        if (voiceStopBtnEl.innerHTML !== desiredStopSvg) {
+          voiceStopBtnEl.innerHTML = desiredStopSvg;
+        }
       }
 
       if (voiceCaptionEl) {
@@ -2103,7 +2141,7 @@ export function createNativeComposerOverlay(actions: {
         const itemId = latest ? `${latest.role}:${latest.itemId}` : null;
         const lineText =
           snap.callStatus === "connecting"
-            ? "Connecting..."
+            ? ""
             : snap.activeTool
               ? `Running ${snap.activeTool}...`
               : latest?.text ?? "";
@@ -2139,7 +2177,12 @@ export function createNativeComposerOverlay(actions: {
         }
       }
 
-      waveMuted = snap.muted || snap.callStatus === "connecting";
+      waveMode =
+        snap.callStatus === "connecting"
+          ? "connecting"
+          : snap.muted
+            ? "muted"
+            : "live";
       return;
     }
 
